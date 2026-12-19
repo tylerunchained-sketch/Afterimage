@@ -95,6 +95,16 @@ class DesktopTests(FilmCase):
         self.assertTrue(page.frames)
         self.assertIsNotNone(page.preview.pixmap())
         self.assertFalse(page.preview.pixmap().isNull())
+        self.assertTrue(page.original.isVisible())
+        self.assertLess(page.through.width(), 170)
+        with patch("afterimage.viewer.QDesktopServices.openUrl", return_value=True) as open_folder:
+            page.reveal(self.home)
+            self.assertEqual(os.path.normpath(open_folder.call_args.args[0].toLocalFile()), str(self.home))
+        if os.name == "nt":
+            from pathlib import Path
+            with patch("afterimage.viewer.QProcess.startDetached", return_value=(True, 1)) as reveal:
+                page.reveal(Path(page.frames[0]["path"]))
+                self.assertEqual(reveal.call_args.args[-1], ["/select,", page.frames[0]["path"]])
         page.through.setText("1@0.1")
         self.assertIsNone(page.scope)
         self.assertIsNone(page.selected)

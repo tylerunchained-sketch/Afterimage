@@ -76,6 +76,18 @@ def versions(db, scope, mid):
 _CURRENT = """EXISTS(SELECT 1 FROM jobs j WHERE j.version=r.version AND
              (r.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=r.parent)))"""
 
+# Only an explicitly selected, completed review covering the exact original window
+# can replace a first pass in ordinary browsing. Automatic reviews remain side by side.
+_REPLACED = """n.rowid IN (
+    SELECT original.rowid FROM runs second
+    JOIN jobs j ON j.version=second.version AND j.state='done'
+    JOIN runs first ON first.version=second.parent AND first.media=second.media AND first.layer=second.layer
+    JOIN notes original ON original.version=first.version AND original.start=second.lo AND original.end=second.hi
+    WHERE second.complete=1 AND json_extract(second.provenance,'$.preferred')=1
+    AND EXISTS(SELECT 1 FROM notes piece WHERE piece.version=second.version GROUP BY piece.version
+               HAVING min(piece.start)=second.lo AND max(piece.end)=second.hi
+               AND abs(sum(piece.end-piece.start)-(second.hi-second.lo))<0.000001))"""
+
 
 def _ref(value):
     version, _, n = value.partition("/")
@@ -90,6 +102,9 @@ def _present(db, row, detail, low=0., high=math.inf):
     if row["parent"]:
         result.update(review=True, first_version=row["parent"], reason=row["reason"])
     flags = json.loads(row["flags"]) if row["flags"] else []
+    if row["replaced"]:
+        result["superseded"] = True
+        flags.append("已有优先复核，首次描述请勿作为事实引用")
     if row["layer"] == "visual":
         visible = row["visible"]
         if visible is None:
@@ -164,6 +179,8 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         params.append(version)
     else:
         predicates.append(_CURRENT)
+        if reviews is None:
+            predicates.append("NOT " + _REPLACED)
     if mid is not None:
         predicates.append("r.media=?")
         params.append(mid)
@@ -173,7 +190,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     if layer:
         predicates.append("r.layer=?")
         params.append(layer)
-    if reviews is not None:
+    if isinstance(reviews, bool):
         predicates.append("r.parent IS NOT NULL" if reviews else "r.parent IS NULL")
     if start > 0 or strict:
         predicates.append("n.start>=?" if strict else "n.end>?")
@@ -188,8 +205,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
             instr(lower(coalesce(json_extract(n.body,'$.visible'),
                          visual_excerpt(coalesce(json_extract(n.body,'$.raw'),n.brief)))),lower(?))>0
             ELSE instr(lower(n.brief),lower(?))>0 OR instr(lower(json_extract(n.body,'$.raw')),lower(?))>0 END""")
-        params.append(search)
-        params.extend((search, search))
+        params.extend((search, search, search))
     sql = """ FROM media m JOIN runs r ON r.media=m.id JOIN notes n ON n.version=r.version WHERE """ + \
           " AND ".join(predicates)
     fields = """m.ep,r.media,r.layer,r.parent,r.reason,n.version,n.n,n.start,n.end,n.brief,
@@ -200,6 +216,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
              THEN json_extract(n.body,'$.raw') END unfiltered"""
     if detail:
         fields += ",n.body,r.provenance"
+    fields += "," + (_REPLACED if version or reviews is not None else "0") + " AS replaced"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"
     picks = _landmarks(db, sql, params, order, offset, limit) if overview else None
     if picks:

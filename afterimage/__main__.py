@@ -86,7 +86,7 @@ def parser():
             p.add_argument("ref")
             p.add_argument("--radius", type=lib.seconds, default=5.)
         p.add_argument("--layer", choices=lib.LAYERS)
-        p.add_argument("--reviews", choices=("first", "only", "all"), default="all")
+        p.add_argument("--reviews", choices=("first", "only", "all"), help="首次、复核，或包括已替代记录的全部结果")
         p.add_argument("--detail", action="store_true")
         p.add_argument("--limit", type=int, default=24)
         p.add_argument("--offset", type=int, default=0)
@@ -155,7 +155,7 @@ def read(db, a):
         return reader.query(db, scope, ref=a.ref)
     if c in ("query", "context"):
         opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail,
-                    reviews={"first": False, "only": True, "all": None}[a.reviews])
+                    reviews={"first": False, "only": True}.get(a.reviews, a.reviews))
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)
         return reader.query(db, scope, episodes=a.episodes, mid=a.id, start=a.start, end=a.end,

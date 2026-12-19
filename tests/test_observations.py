@@ -6,6 +6,33 @@ from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_preferred_review_preserves_history_and_scope(self):
+        mid = self.add(self.film(audio=False))
+        lib.put(self.db, "intent", "run")
+        item = lib.claim(self.db)
+        lib.begin_run(self.db, item, {"kind": "visual"})
+        lib.record(self.db, item, 0, 0, 4, "旧地点", {"raw": "旧地点"})
+        lib.finish(self.db, item, "done")
+        original = item["version"] + "/0"
+        lib.schedule_review(self.db, mid, "visual", 0, 4)
+        second = lib.claim(self.db)
+        lib.begin_run(self.db, second, {"kind": "visual", "preferred": True})
+        scope = reader.Scope("海岸", 1)
+        lib.record(self.db, second, 0, 0, 2, "近景", {"raw": "近景"})
+        self.assertTrue(reader.query(self.db, scope, search="旧地点")["items"])
+        lib.record(self.db, second, 1, 2, 4, "远景", {"raw": "远景"})
+        lib.finish(self.db, second, "done")
+        self.assertFalse(reader.query(self.db, scope, search="旧地点")["items"])
+        self.assertEqual(len(reader.query(self.db, scope, reviews="all")["items"]), 3)
+        self.assertEqual(len(reader.query(self.db, scope, reviews=False)["items"]), 1)
+        self.assertEqual(len(reader.context(self.db, scope, original)["items"]), 2)
+        old = reader.query(self.db, scope, ref=original)["items"][0]
+        self.assertTrue(old["superseded"])
+        self.assertEqual(old["evidence"]["raw"], "旧地点")
+        limited = reader.Scope("海岸", 1, 2.1)
+        self.assertFalse(reader.query(self.db, limited, ref=original)["items"])
+        self.assertEqual([r["text"] for r in reader.query(self.db, limited)["items"]], ["近景"])
+
     def test_separate_guesses_and_keep_screen_text(self):
         shot = "画面\n前景有数道竖条，可能是栅栏。后面可见浅色长桌。\n"
         raw = shot * 3 + "**画面文字**：可能是春天\n标签：长桌、监狱\n需复核：是否是院墙"

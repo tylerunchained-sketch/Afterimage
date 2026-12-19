@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime
+import os
+from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QProcess, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
                                QVBoxLayout, QWidget)
 
@@ -29,8 +31,11 @@ class LibraryPage(QWidget):
         self.work.setMinimumWidth(130)
         self.work.setMaximumWidth(310)
         self.work.currentIndexChanged.connect(self.changed_title)
+        self.folder = button("打开文件夹", self.folder_menu)
+        self.folder.setToolTip("查看资料库位置，或在文件夹中选中当前关键帧、原片")
         self.through = QLineEdit()
-        self.through.setPlaceholderText("例如 2 或 3@12:30")
+        self.through.setFixedWidth(136)
+        self.through.setPlaceholderText("集数或集@时间")
         self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。电影通常为第 1 集。全部看完填 end。")
         self.through.textChanged.connect(self.clear_scope)
         self.through.returnPressed.connect(self.confirm)
@@ -82,9 +87,9 @@ class LibraryPage(QWidget):
         self.revisions = button("历史", self.history, "link")
         self.original = button("模型原文", self.show_original, "link")
         self.context = button("看前后", self.around, "link")
-        scope_bar = panel(
-            box(label("作品"), self.work, label("本次看到"), self.through, button("确认范围", self.confirm, "primary")),
-            self.note, margin=15, gap=7)
+        scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
+                              button("确认范围", self.confirm, "primary"), None, self.folder, gap=8),
+                          self.note, margin=15, gap=7)
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
                       button("查找", self.search), button("概览", lambda: self.search(True)))
         left = panel(self.results, box(self.page, None, self.back, self.forward), margin=10, gap=4)
@@ -128,6 +133,41 @@ class LibraryPage(QWidget):
         self.through.clear()
         self.filter.clear()
         self.clear_scope()
+
+    def folder_menu(self):
+        menu = QMenu(self)
+        menu.addAction("打开资料库文件夹（全部作品共用）").setData(self.window.home)
+        menu.addSeparator()
+        frame = Path(self.frames[self.index]["path"]) if self.frames else None
+        source = None
+        if self.selected and self.scope:
+            row = self.db.execute("SELECT path FROM media WHERE id=? AND title=? AND ep=?",
+                                  (self.selected["id"], self.scope.title, self.selected["episode"])).fetchone()
+            if row:
+                source = Path(row["path"])
+        for name, path in (("定位当前关键帧", frame), ("定位本集原片", source)):
+            action = menu.addAction(name if path else name + "（请先选记录）")
+            action.setEnabled(bool(path))
+            action.setData(path)
+        chosen = menu.exec(self.folder.mapToGlobal(self.folder.rect().bottomLeft()))
+        if chosen:
+            try:
+                self.reveal(chosen.data())
+            except (OSError, ValueError) as exc:
+                error(self, exc)
+
+    def reveal(self, path):
+        if path == self.window.home:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        elif not path.is_file():
+            raise ValueError("文件已离线或移动。可以重连原片，也可以打开资料库文件夹。")
+        elif os.name == "nt":
+            explorer = str(Path(os.environ["WINDIR"]) / "explorer.exe")
+            opened, _ = QProcess.startDetached(explorer, ["/select,", str(path)])
+        else:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+        if not opened:
+            raise OSError("无法打开文件位置，请检查文件管理器")
 
     def clear_scope(self):
         self.stop_audio()
@@ -378,8 +418,15 @@ class LibraryPage(QWidget):
     def history(self):
         versions = reader.versions(self.db, self.scope, self.selected["id"])
         menu = QMenu(self)
+        first = self.selected.get("first_version")
+        jump = None
+        if first and reader.query(self.db, self.scope, version=first, start=self.selected["start"],
+                                  end=self.selected["end"], limit=1)["items"]:
+            jump = menu.addAction("查看本段首次观察")
+            jump.setData(first)
+            menu.addSeparator()
         for row in versions:
-            name = lib.LABELS[row["layer"]] + ("复核" if row["parent"] else "")
+            name = lib.LABELS[row["layer"]] + ("复核" if row["parent"] else "首次")
             stamp = datetime.fromtimestamp(row["created"]).strftime("%m-%d %H:%M")
             action = menu.addAction(f'{stamp}   ·   {name}   ·   {row["version"][:8]}   ·   {row["visible"]} 条')
             action.setData(row["version"])
@@ -388,8 +435,8 @@ class LibraryPage(QWidget):
             self.episode.setCurrentIndex(self.episode.findData(self.selected["id"]))
             self.layer.setCurrentIndex(0)
             self.filter.clear()
-            self.low.clear()
-            self.high.clear()
+            self.low.setText(lib.stamp(self.selected["start"]) if chosen == jump else "")
+            self.high.setText(lib.stamp(self.selected["end"]) if chosen == jump else "")
             self.anchor, self.version, self.overview = None, chosen.data(), False
             self.load(0)
 
