@@ -68,6 +68,17 @@ def parser():
             p.add_argument("--foreground", action="store_true", help="等处理结束并返回队列状态")
     commands.add_parser("_worker")
     cmd("works", "仅列出作品名和独立笔记目录编号")
+    p = cmd("remove", "预览删除整部作品或指定条目。核对后以相同范围和预览编号执行")
+    p.allow_abbrev = False
+    p.add_argument("--title", required=True)
+    p.add_argument("--id", type=int, nargs="+", help="仅删除这些条目编号，省略则针对整部作品")
+    p.add_argument("--confirm", help="已确认删除范围后传入对应的 preview_id")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--backup", type=Path, help="在此目录新建并校验独立备份")
+    how.add_argument("--no-backup", action="store_true", help="永久删除，不留备份")
+    p = cmd("reclaim", "核对或重试此前已确认删除但仍被占用的图片")
+    p.allow_abbrev = False
+    p.add_argument("--confirm", help="来自本次图片清理预览的 preview_id")
     cmd("coverage", "查看可见范围内的集数与资料覆盖", scope=True)
     cmd("versions", "查看指定条目的历史分析和复核版本", scope=True, mid=True)
     cmd("get", "读取单条原始记录和图像路径", scope=True).add_argument("ref")
@@ -201,7 +212,17 @@ def execute(a):
     if c == "probe":
         from .pipeline import probe
         return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track, gpu=a.measure_gpu)
-    with closing(lib.connect(home, readonly=c in READ)) as db:
+    maintenance = c in ("remove", "reclaim")
+    if maintenance and not (home / "catalog.sqlite3").is_file():
+        raise FileNotFoundError("尚未建立资料库")
+    with closing(lib.connect(home, readonly=c in READ or (maintenance and a.confirm is None))) as db:
+        if maintenance:
+            from . import storage
+            if c == "reclaim":
+                return storage.retry(db, confirm=a.confirm)
+            if a.confirm is None:
+                return storage.preview(db, a.title, a.id)
+            return storage.remove(db, a.title, a.id, a.confirm, backup=a.backup, no_backup=a.no_backup)
         if c in READ or c == "review":
             return read(db, a)
         if c == "add":

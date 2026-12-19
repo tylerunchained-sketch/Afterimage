@@ -127,6 +127,11 @@ class Window(QMainWindow):
         if lib.get(self.db, "quit") != self.quit_token:
             self.close_panel()
             return
+        if self.stack.currentIndex() == 1:
+            if self.library.removal != lib.get(self.db, "last_removal"):
+                self.library.refresh()
+            elif self.library.retry.isVisible():
+                self.library.refresh_pending()
         self.queue.refresh()
         report = self.queue.report
         status = "后台处理中" if report["worker"] else "后台已停止"

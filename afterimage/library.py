@@ -179,6 +179,12 @@ def medium(db, mid):
     return dict(row)
 
 
+def next_id(db, table):
+    # An old window, an Agent or a cached reference must never address a replacement item.
+    largest = db.execute(f"SELECT max(id) FROM {table}").fetchone()[0] or 0
+    return max(largest, int(get(db, "retired_" + table, 0))) + 1
+
+
 def _state(layer, track, subs):
     if layer == "audio" and track is None or layer == "subtitles" and subs == SKIP:
         return "missing"
@@ -217,11 +223,13 @@ def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"
                 raise ValueError("同名文件已变化，请先核实并重连原片")
             _restore_position(db, row["id"])
             return row["id"]
-        mid = db.execute("""INSERT INTO media(path,title,ep,mode,track,subs,info,duration,stat,pos)
-            VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(pos),0)+1 FROM media))""",
-            (path, title.strip(), ep, mode, track, pack(subs), pack(info), info["duration"], stat)).lastrowid
-        db.executemany("INSERT INTO jobs(media,layer,state) VALUES(?,?,?)",
-                       [(mid, layer, _state(layer, track, subs)) for layer in LAYERS])
+        mid = next_id(db, "media")
+        db.execute("""INSERT INTO media(id,path,title,ep,mode,track,subs,info,duration,stat,pos)
+            VALUES(?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(pos),0)+1 FROM media))""",
+            (mid, path, title.strip(), ep, mode, track, pack(subs), pack(info), info["duration"], stat))
+        db.executemany("INSERT INTO jobs(id,media,layer,state) VALUES(?,?,?,?)",
+                       [(i, mid, layer, _state(layer, track, subs))
+                        for i, layer in enumerate(LAYERS, next_id(db, "jobs"))])
     return mid
 
 
@@ -351,8 +359,8 @@ def schedule_review(db, mid, layer, lo, hi, reason="manual", *, parent=None):
                               (parent, lo, hi, reason)).fetchone()
         if previous:
             return previous[0]
-        return db.execute("""INSERT INTO jobs(media,layer,parent,lo,hi,reason,state,cursor)
-            VALUES(?,?,?,?,?,?,'pending',?)""", (mid, layer, parent, lo, hi, reason, lo)).lastrowid
+        return db.execute("""INSERT INTO jobs(id,media,layer,parent,lo,hi,reason,state,cursor)
+            VALUES(?,?,?,?,?,?,?,'pending',?)""", (next_id(db, "jobs"), mid, layer, parent, lo, hi, reason, lo)).lastrowid
 
 
 def next_task(db):
@@ -419,9 +427,9 @@ def record(db, item, n, start, end, brief, body, elapsed=0, frames=(), review=No
     db.execute("UPDATE jobs SET done=done+1,cursor=max(cursor,?),elapsed=elapsed+? WHERE id=?",
                (end, elapsed, item["job"]))
     if review:
-        db.execute("""INSERT INTO jobs(media,layer,parent,lo,hi,reason,state,cursor)
-                      VALUES(?,?,?,?,?,?,'pending',?)""",
-                   (item["id"], item["layer"], version, start, end, review, start))
+        db.execute("""INSERT INTO jobs(id,media,layer,parent,lo,hi,reason,state,cursor)
+                      VALUES(?,?,?,?,?,?,?,'pending',?)""",
+                   (next_id(db, "jobs"), item["id"], item["layer"], version, start, end, review, start))
 
 
 def finish(db, item, state, error=""):

@@ -200,11 +200,14 @@ def process(db, home, item, engine, check):
         result = analyze(engine, spec, kind, a, b, payload, facts, check, review)
         if lib.signature(item["path"]) != item["stat"]:
             raise ValueError("处理期间原片发生变化，请核实后重连")
-        frames = store_frames(home, payload) if kind == "visual" else []
         follow = None
         if kind != "asr" and not review and cfg.get("auto_review", True) and result["flags"]:
             follow = "、".join(result["flags"])
         with lib.transaction(db):
+            # Serialize publishing a file and its reference with reclaiming unreferenced files.
+            if not lib.active(db, item):
+                raise lib.Interrupted
+            frames = store_frames(home, payload) if kind == "visual" else []
             text = result.get("visible", result["raw"])
             lib.record(db, item, n, a, b, brief(text), result, time.monotonic() - before,
                        frames=frames, review=follow)

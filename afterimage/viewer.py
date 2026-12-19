@@ -11,7 +11,7 @@ from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
                                QVBoxLayout, QWidget)
 
-from . import library as lib, reader
+from . import library as lib, manage, reader, storage
 from .ui import background, box, button, cell, combo, error, label, panel, table
 
 
@@ -33,6 +33,11 @@ class LibraryPage(QWidget):
         self.work.currentIndexChanged.connect(self.changed_title)
         self.folder = button("打开文件夹", self.folder_menu)
         self.folder.setToolTip("查看资料库位置，或在文件夹中选中当前关键帧、原片")
+        self.remove = button("删除资料…", self.remove_data)
+        self.remove.setStyleSheet("QPushButton:enabled {color:#b34236;} QPushButton:hover:enabled {background:#fff3ef;}")
+        self.retry = button("", lambda: manage.retry(self), "link")
+        self.retry.hide()
+        self.removal = lib.get(self.db, "last_removal")
         self.through = QLineEdit()
         self.through.setFixedWidth(136)
         self.through.setPlaceholderText("集数或集@时间")
@@ -88,8 +93,8 @@ class LibraryPage(QWidget):
         self.original = button("模型原文", self.show_original, "link")
         self.context = button("看前后", self.around, "link")
         scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
-                              button("确认范围", self.confirm, "primary"), None, self.folder, gap=8),
-                          self.note, margin=15, gap=7)
+                              button("确认范围", self.confirm, "primary"), None, self.folder, self.remove, gap=8),
+                          box(self.note, self.retry), margin=15, gap=7)
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
                       button("查找", self.search), button("概览", lambda: self.search(True)))
         left = panel(self.results, box(self.page, None, self.back, self.forward), margin=10, gap=4)
@@ -117,6 +122,8 @@ class LibraryPage(QWidget):
     def refresh(self):
         current = self.work.currentText()
         names = [v["title"] for v in reader.works(self.db)]
+        self.remove.setEnabled(bool(names))
+        self.refresh_pending()
         if names != [self.work.itemText(i) for i in range(self.work.count())]:
             self.work.blockSignals(True)
             self.work.clear()
@@ -128,6 +135,33 @@ class LibraryPage(QWidget):
                 self.changed_title()
         if not names:
             self.note.setText("还没有影片。可以先在任务队列中添加文件或文件夹。")
+        change = lib.get(self.db, "last_removal")
+        if self.removal != change:
+            self.removal = change
+            if self.scope:
+                self.confirm()
+
+    def refresh_pending(self):
+        pending = storage.pending(self.db)
+        self.retry.setVisible(bool(pending))
+        self.retry.setText(f"继续清理 {pending} 张图片…")
+
+    def remove_data(self):
+        title = self.work.currentText()
+        mid = self.episode.currentData()
+        ids = None
+        if mid == -1:
+            ids = [r["id"] for r in reader.coverage(self.db, self.scope) if r["episode"] in self.selected_episodes]
+        elif mid is not None:
+            ids = [mid]
+        try:
+            dlg = manage.RemoveDialog(self, title, ids)
+            if dlg.exec() and dlg.outcome:
+                self.refresh()
+                self.window.refresh()
+                manage.report(self, dlg.outcome)
+        except (OSError, ValueError) as exc:
+            error(self, exc)
 
     def changed_title(self):
         self.through.clear()
