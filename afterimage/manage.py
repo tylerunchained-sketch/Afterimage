@@ -109,6 +109,9 @@ class RemoveDialog(QDialog):
                 details = (f"{counts['media']} 项  ·  {counts['runs']} 个版本  ·  {counts['notes']} 条记录\n"
                            f"独占图片 {plan['unique_frames']} 张，预计清理 {size(plan['estimated_frame_bytes'])}。"
                            f"共用 {plan['shared']} 张，保留。")
+                if counts.get("user_checks") or counts.get("character_marks"):
+                    details += (f"\n含核对和补充 {counts['user_checks']} 条、角色标记 {counts['character_marks']} 条"
+                                "（含历史操作）。")
                 if plan["missing"] or plan["protected"]:
                     details += f"\n另有 {plan['missing']} 张已缺失，{plan['protected']} 个异常或受保护的文件不会删除。"
                 self.summary.setText(details)

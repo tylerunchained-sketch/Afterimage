@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 _HEADER = re.compile(r"(?<![无不])需复核[」】* \t]*[：:]?[ \t*]*\n?")
-_STOP = re.compile(r"\n\s*(?:[#*「【-]*\s*(?:画面|标签)|镜头[一二三四五六七八九十\d]+\s*[（(:：]?\s*\d+\.)")
+_NEGATED = re.compile(r"(?:没有|并无|无|未发现|不|不存在|未见|未出现)(?:任何|其他|特别|明显|重要|额外|的|再|进一步|[ \t])*\Z")
+_STOP = re.compile(r"\n\s*[#*「【-]*\s*(?:画面|标签)")
+_HEADING = re.compile(r"^[#*「【 -]*镜头[一二三四五六七八九十\d]+(?=[（(:：】*\s]|$)")
+_QUESTION = re.compile(r"不清|模糊|无法|疑|难以|辨认|不能|不可|不明|不确定|不详|是否|[？?]")
 _EMPTY = re.compile(r"^(?:无|否|没有|无须复核|无需|暂无|无疑点|不需要|(?:暂无|无|没有)(?:明显|其他|重要|需|需要|的|可见|模糊|特别|进一步|复核|疑点|细节|内容|问题|不清晰|项目)+)[。.!！\s*]*$")
 _TEXT = re.compile(r"文字|字迹|字符|字样|小字|字幕|标语|招牌|标识|标牌|数字|编号|指针|时刻|刻度|写着|写的|辨读|读出|抄录|台词")
 _MOTION = re.compile(r"动作|手势|手指|手部|手持|手中|手里|握|接触|碰到|交接|触碰|拿起|递给|放下|抬起|张开|掉落|移动|离开|短暂|瞬间|转身|变化|先后")
@@ -19,6 +22,7 @@ _NUM = r"[一二三四五六七八九十\d]+"
 _SHOT = re.compile(rf"镜头\s*({_NUM})|第\s*({_NUM})\s*个?镜头")
 _IMG = re.compile(rf"第?\s*({_NUM})\s*(?:张图|幅图|张图片|帧)|图\s*({_NUM})|第\s*({_NUM})\s*图")
 _TIME = re.compile(r"(?<![\d:])(\d+(?:\.\d+)?)\s*(?:秒|s\b)")
+_DURATION = re.compile(r"(?:持续|长达|时长|用时|历时|总共|长约|仅有|停留|一共|不到|不足|超过|短短)(?:了|为|有|约|大约|近|仅|[：: \t])*$")
 _RANGE = re.compile(rf"{_NUM}(?:\.\d+)?\s*(?:秒|s|图|张|帧)?\s*(?:[-~—–至到]|、(?=\s*{_NUM}))\s*(?:第|图|镜头)?\s*{_NUM}")
 TOPICS = {"text": "画面文字", "action": "动作细节", "face": "表情视线",
           "detail": "物件细节", "incomplete": "记录中断", "audio": "原声疑点"}
@@ -28,9 +32,16 @@ def questions(raw):
     """Read only the doubt section, never the description of the following shot."""
     matches = list(_HEADER.finditer(raw))
     for i, header in enumerate(matches):
+        if _NEGATED.search(raw[max(0, header.start()-30):header.start()]):
+            continue
         end = matches[i + 1].start() if i + 1 < len(matches) else len(raw)
         text = _STOP.split(raw[header.end():end].strip(), maxsplit=1)[0].strip()
-        text = text.split("\n\n")[0].strip()
+        lines = []
+        for line in text.split("\n\n")[0].splitlines():
+            if lines and _HEADING.match(line) and not (_HEADING.match(lines[0]) and _QUESTION.search(line)):
+                break
+            lines.append(line)
+        text = "\n".join(lines).strip()
         if text and not _EMPTY.fullmatch(text):
             yield text, header.start()
 
@@ -91,7 +102,8 @@ def _locate(issue, raw, edges, times):
     indices = [i - 1 for i in _numbers(_IMG, issue.text)]
     if indices and all(0 <= i < len(times) for i in indices):
         return {shot(times[i]) for i in indices}
-    points = [float(m[1]) + edges[0] for m in _TIME.finditer(issue.text)]
+    points = [float(m[1]) + edges[0] for m in _TIME.finditer(issue.text)
+              if not _DURATION.search(issue.text[:m.start()])]
     if points and all(edges[0] <= t < edges[-1] for t in points):
         return {shot(t) for t in points}
     shots = [j - 1 for j in _numbers(_SHOT, issue.text)]

@@ -10,6 +10,32 @@ from .test_storage import SyntheticLibrary, jpeg
 
 
 class FocusTests(SyntheticLibrary):
+    def test_negation_new_shot_vs_list_of_doubts_and_duration(self):
+        def plan(raw):
+            result = recheck.plan({"raw": raw, "cuts": [12]}, "deep", 10, 14, [10, 13])
+            return result and result["ranges"]
+        for text in ("没有需复核的文字", "无明显需复核的动作细节", "未发现需复核内容"):
+            self.assertIsNone(plan(text))
+        self.assertEqual(plan("标签\n无\n需复核\n图2表情"), [[12, 14]])
+        self.assertEqual(plan("镜头1：看纸条。\n需复核：第1图纸条文字\n镜头2：人物转身离开。"), [[10, 12]])
+        self.assertEqual(plan("需复核：镜头一：纸条文字看不清\n镜头二：目光模糊"), [[10, 12], [12, 14]])
+        self.assertEqual(plan("需复核：持续约1秒的手部动作模糊"), [[10, 12], [12, 14]])
+        self.assertEqual(plan("需复核：1秒处文字看不清"), [[10, 12]])
+
+    def test_text_import_does_not_block_other_measured_estimates(self):
+        def job(kind, count, state):
+            return dict(kind=kind, review=False, state=state, count=count,
+                        progress=float(state == "done"), elapsed=count*2., range=[0, 100])
+        rows = [dict(id=i, mode="standard", pos=i, urgent=i == 1,
+                     jobs=[job(layer, 5 if i==1 and layer!="subtitles" else 0, "done" if i==1 else "pending")
+                           for layer in lib.LAYERS]) for i in (1, 2)]
+        report = progress.summarize(rows, [])
+        self.assertEqual(report["eta"], 20)
+        self.assertTrue(report["pending_text"])
+        self.assertFalse(report["unmeasured"])
+        rows[1]["jobs"] = [job("subtitles", 0, "pending")]
+        self.assertIsNone(progress.summarize(rows, [])["eta"])
+
     def test_local_change_is_a_hint_not_an_observation(self):
         still = np.zeros((46, 80), dtype="uint8")
         hand = still.copy()
@@ -104,14 +130,24 @@ class FocusTests(SyntheticLibrary):
             lib.edit(self.db, mid, visual_type="unknown")
 
     def test_old_interruption_keeps_same_run(self):
+        self.check_old_resume(self.add(), False)
+
+    def test_started_old_automatic_review_does_not_get_reclassified(self):
         mid = self.add()
+        self.record(mid, "orange")
+        lib.schedule_review(self.db, mid, "visual", 0, 4, "辨识疑点")
+        self.check_old_resume(mid, True)
+
+    def check_old_resume(self, mid, review):
         lib.put(self.db, "intent", "run")
         item = lib.claim(self.db)
         item["sha"] = lib.digest(item["path"])
         spec = {"model": "fixture"}
-        prompt = models.build_request(spec, "visual", 0, 1, [], visual_type="legacy")
-        provenance = {"revision": 1, "kind": "visual", "mode": "standard", "review": False,
-                      "sampling": {"frames": 6, "window": 7.2, "width": 704},
+        prompt = models.build_request(spec, "visual", 0, 1, [], review, visual_type="legacy")
+        sampling_cfg = ({"frames": 7, "window": 7.2*.48, "width": 1920, "per_shot": True} if review
+                        else {"frames": 6, "window": 7.2, "width": 704})
+        provenance = {"revision": 1, "kind": "visual", "mode": "standard", "review": review,
+                      "sampling": sampling_cfg,
                       "prompt": lib.key(prompt["messages"]), "boundary_key": lib.key([]), **models.identify(spec)}
         lib.begin_run(self.db, item, provenance)
         with lib.transaction(self.db):
@@ -127,6 +163,38 @@ class FocusTests(SyntheticLibrary):
         self.assertEqual(engine.ask.call_args.kwargs["visual_type"], "legacy")
         self.assertEqual(item["version"], resumed["version"])
         self.assertEqual(item["id"], mid)
+
+    def test_interrupted_focused_review_resumes_only_selected_ranges(self):
+        mid = self.add()
+        self.record(mid, "red", "blue", "black", "orange")
+        self.db.execute("UPDATE notes SET body=?", (lib.pack({"raw": "需复核：图1、图4的文字", "cuts": [1,2,3]}),))
+        lib.schedule_review(self.db, mid, "visual", 0, 4, "辨识疑点")
+        lib.put(self.db, "intent", "run")
+        item = lib.claim(self.db)
+        starts = []
+        def partial(_item, _kind, params, _check, start, stop, _boundaries):
+            self.assertEqual(params["frames"], 3)
+            starts.append((start, stop))
+            yield start, .5 if start == 0. else stop, [(start, jpeg("green"))], {}
+        def interrupt_after_commit(force=False):
+            if force:
+                raise lib.Interrupted
+        engine = Mock()
+        engine.ask.side_effect = lambda *a, **kw: {"raw": "第二次观察", "elapsed": 1}
+        with patch.object(models, "settings", return_value={"visual": {"model": "fixture"}}), \
+                patch.object(pipeline, "windows", side_effect=partial):
+            with self.assertRaises(lib.Interrupted):
+                pipeline.process(self.db, self.home, item, engine, interrupt_after_commit)
+            lib.finish(self.db, item, "pending")
+            progress_now = worker.status(self.db)["items"][0]["stages"]["visual_review"]["progress"]
+            self.assertEqual(progress_now, .25)
+            resumed = lib.claim(self.db)
+            pipeline.process(self.db, self.home, resumed, engine, lambda **_: None)
+            lib.finish(self.db, resumed, "done")
+        self.assertEqual(item["version"], resumed["version"])
+        self.assertEqual(starts, [(0., 1.), (.5, 1.), (3., 4.)])
+        rows = self.db.execute("SELECT start,end FROM notes WHERE version=? ORDER BY n", (item["version"],))
+        self.assertEqual(list(map(tuple, rows)), [(0., .5), (.5, 1.), (3., 4.)])
 
     def test_stage_estimates_include_unmeasured_work(self):
         def job(kind, done, state, pos, **kw):

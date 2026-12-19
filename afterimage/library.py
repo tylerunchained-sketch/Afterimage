@@ -248,9 +248,14 @@ def _reset(db, row, layers, force):
                    (state, int(force), row["id"], layer))
 
 
-def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visual_type=None):
+def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visual_type=None, expected=None):
     with transaction(db):
         row = medium(db, mid)
+        info = json.loads(row["info"])
+        if expected is not None:
+            current = {**row, "subs": json.loads(row["subs"]), "visual_type": info.get("visual_type", "general")}
+            if any(current[k] != v for k, v in expected.items()):
+                raise ValueError("其他窗口或 Agent 已修改此项，本次没有覆盖。请重新打开核对。")
         new = {**row, **{k: v for k, v in dict(title=title, ep=ep, mode=mode, track=track).items()
                          if v is not None}}
         new["title"] = new["title"].strip()
@@ -258,7 +263,6 @@ def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visu
             new["subs"] = pack(list(dict.fromkeys(subs)))
         # Renaming an offline film must not require any of its old sidecars.
         selected = json.loads(new["subs"])
-        info = json.loads(row["info"])
         _validate(new["title"], new["ep"], new["mode"], new["track"],
                   selected if subs is not None or selected == ASR else [], info)
         layers = set()

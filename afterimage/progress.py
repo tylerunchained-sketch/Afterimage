@@ -12,6 +12,7 @@ def summarize(rows, blocked):
     samples = defaultdict(lambda: [0., 0., 0])
     seconds, unmeasured, running = 0., set(), None
     total = done = 0.
+    pending_text = pending_models = False
     for row in rows:
         for job in row["jobs"]:
             part = job["kind"] + ("_review" if job["review"] else "")
@@ -53,6 +54,13 @@ def summarize(rows, blocked):
             if job["state"] not in BUSY:
                 continue
             stage["pending"] += 1
+            if part == "subtitles":
+                # Plain subtitle imports are never timed by the model. Don't let an untimed
+                # sidecar block otherwise measured queue estimates or report a fictitious zero.
+                pending_text |= active
+                stage["eta"] = None
+                continue
+            pending_models |= active
             elapsed, covered, count = samples[part, row["mode"], job.get("method")]
             if covered and count >= 3:
                 eta = (1 - job["progress"]) * units * elapsed / covered
@@ -77,7 +85,9 @@ def summarize(rows, blocked):
         if row["pos"] is not None:
             total += row_total
             done += row_done
-    return {"progress": round(done / total, 4) if total else 0.,
+    if pending_text and not pending_models:
+        unmeasured.add("subtitles")
+    return {"progress": round(done / total, 4) if total else 0., "pending_text": pending_text,
             "eta": None if unmeasured or blocked else round(seconds),
             "estimated_seconds": round(seconds), "unmeasured": [k for k in ORDER if k in unmeasured],
             "current": {"id": running[0], "stage": running[1]} if running else None}

@@ -1,10 +1,18 @@
 """Optional, user-confirmed reference pictures. The dot belongs to one frame."""
 from PySide6.QtCore import QPointF, Qt, QSize
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QDialog, QLabel, QListWidget, QListWidgetItem, QSizePolicy
+from PySide6.QtWidgets import QDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy
 
 from . import annotations as user, library as lib
 from .ui import box, button, combo, error, label, panel
+
+
+def visibility_field(scope):
+    field = QLineEdit()
+    field.setPlaceholderText(scope.description())
+    field.setToolTip("留空沿用本次观看范围。填 3 表示看完第 3 集可见，填 3@12:30 表示第 3 集看到 12 分 30 秒可见。")
+    field.setMaximumWidth(205)
+    return field
 
 
 def tagged(pixmap, point):
@@ -98,7 +106,10 @@ class Characters(QDialog):
         if frame:
             self.photo.display(frame["path"])
             self.caption.setText("只标记图上这一处。可以为同一角色补充不同角度，不会给其他画面自动命名。")
-            controls = box(label("角色名"), self.name, button("保存标记", self.save, "primary"))
+            self.visible_from = visibility_field(self.scope)
+            controls = box(box(label("角色名"), self.name, button("保存标记", self.save, "primary")),
+                           box(label("名字最早可见"), self.visible_from,
+                               label("可改填集数或集数@时间", "small"), None), vertical=True)
             title = "点击图中的人物、动物或其他角色"
         else:
             title = "当前范围内的角色参考图"
@@ -130,7 +141,7 @@ class Characters(QDialog):
             return
         try:
             user.mark(self.db, self.scope, self.ref, self.name.currentText(),
-                      self.frame["at"], *self.photo.point)
+                      self.frame["at"], *self.photo.point, visible_from=self.visible_from.text().strip())
             self.accept()
         except ValueError as exc:
             error(self, exc)

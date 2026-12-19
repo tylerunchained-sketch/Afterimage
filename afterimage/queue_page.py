@@ -174,7 +174,8 @@ class QueuePage(QWidget):
                 if key != part and other["pending"]:
                     count = f' {other["pending"]} 段' if key.endswith("_review") else ""
                     later.append(progress.NAMES[key] + count)
-            estimate = ("已排任务约剩 " + format_time(status["eta"]) if status["eta"] is not None
+            subject = "已排模型任务" if status["pending_text"] else "已排任务"
+            estimate = (subject + "约剩 " + format_time(status["eta"]) if status["eta"] is not None
                         else "队列总时间待估")
             if part in ("visual", "audio") and stage["progress"] < 1:
                 estimate += "，可能新增复核"
@@ -336,13 +337,15 @@ class QueuePage(QWidget):
             return self.window.message("请先选择要补字幕的影片。")
         mid = self.current()["id"]
         row = importer.editable(self.db, mid)
-        previous = row["subs"]
+        previous = {k: row[k] for k in ("title", "ep", "track", "mode", "visual_type", "subs")}
+        previous["subs"] = list(previous["subs"])
         dialog = importer.ImportDialog(self, [row], extra_subs)
         if dialog.exec():
             try:
-                lib.edit(self.db, mid, title=row["title"], ep=row["ep"], track=row["track"],
-                         mode=row["mode"], visual_type=row["visual_type"],
-                         subs=row["subs"] if row["subs"] != previous else None)
+                changes = {k: row[k] for k, v in previous.items() if row[k] != v}
+                if changes:
+                    expected = {k: previous[k] for k in changes}
+                    lib.edit(self.db, mid, **changes, expected={"path": row["path"], **expected})
                 self.refresh()
             except Exception as exc:
                 error(self, exc)

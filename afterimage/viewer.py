@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QDialog, QInputDialog, QLineEdit, QMenu, QPlainTe
                                QVBoxLayout, QWidget)
 
 from . import annotations as user, attention, library as lib, manage, reader, recheck, storage
-from .characters import Characters, tagged
+from .characters import Characters, tagged, visibility_field
 from .ui import background, box, button, cell, combo, error, label, panel, table
 
 
@@ -43,8 +43,8 @@ class LibraryPage(QWidget):
         self.removal = lib.get(self.db, "last_removal")
         self.through = QLineEdit()
         self.through.setFixedWidth(136)
-        self.through.setPlaceholderText("集数或集@时间")
-        self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。电影通常为第 1 集。全部看完填 end。")
+        self.through.setPlaceholderText("集数或“看完”")
+        self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。电影通常为第 1 集。整部看完可填“看完”。")
         self.through.textChanged.connect(self.clear_scope)
         self.through.returnPressed.connect(self.confirm)
         self.episode = combo([("全部可见集", None)])
@@ -233,7 +233,7 @@ class LibraryPage(QWidget):
         self.checks.hide()
         self.results.setHorizontalHeaderLabels(["集", "起点", "来源", "观察与原文"])
         self.selected_episodes = []
-        self.note.setText("看完第 2 集填 2，看到第 3 集 12 分 30 秒填 3@12:30。电影按第 1 集填写，全部看完填 end。")
+        self.note.setText("看完第 2 集填 2，第 3 集看到 12 分 30 秒填 3@12:30。电影按第 1 集填写，整部看完可填“看完”。")
         self.episode.clear()
         self.episode.addItem("全部可见集", None)
         self.entries = []
@@ -265,8 +265,11 @@ class LibraryPage(QWidget):
 
     def episode_changed(self):
         if self.episode.currentData() == -1:
+            scope = self.scope
             text, ok = QInputDialog.getText(self, "多集对照", "用逗号分隔集数，例如 1, 3, 5",
                                             text=", ".join(map(str, self.selected_episodes)))
+            if self.scope is not scope or scope is None:
+                return
             if not ok:
                 self.episode.setCurrentIndex(0)
                 return
@@ -306,18 +309,46 @@ class LibraryPage(QWidget):
             self.refresh_checks()
             self.load(0)
 
+    def correction_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("补充或纠错")
+        text = QPlainTextEdit()
+        text.setPlaceholderText("写下你能确认的内容。原始观察会保留。")
+        visible = visibility_field(self.scope)
+        def accept():
+            if not text.toPlainText().strip():
+                text.setFocus()
+                return
+            try:
+                if visible.text().strip():
+                    reader.Scope.parse(self.work.currentText(), visible.text().strip())
+                dialog.accept()
+            except ValueError as exc:
+                error(dialog, exc)
+                visible.setFocus()
+        layout = box(text, box(label("这条补充最早可见"), visible, None),
+                     label("留空按本次观看范围。可填 3 表示看完第 3 集，或填 3@12:30。", "muted", True),
+                     box(None, button("取消", dialog.reject), button("保存补充", accept, "primary")), vertical=True)
+        layout.setContentsMargins(18, 18, 18, 18)
+        dialog.setLayout(layout)
+        dialog.resize(490, 295)
+        if dialog.exec():
+            return text.toPlainText(), visible.text().strip()
+        return None
+
     def feedback(self, state):
         if not self.selected:
             return
-        comment = ""
+        target = self.selected
+        comment, visible = "", None
         if state == "correction":
-            comment, ok = QInputDialog.getMultiLineText(
-                self, "补充或纠错", "写下你能确认的内容。单独保存，在本次观看范围及之后可见。")
-            if not ok:
+            correction = self.correction_dialog()
+            if not correction or not self.still_selected(target):
                 return
+            comment, visible = correction
         try:
             index = self.results.currentRow()
-            user.check(self.db, self.scope, self.selected["ref"], state, comment)
+            user.check(self.db, self.scope, target["ref"], state, comment, visible_from=visible)
             self.refresh_checks()
             if self.checking and not self.suggestions:
                 self.search()
@@ -329,6 +360,12 @@ class LibraryPage(QWidget):
                     self.results.setCurrentCell(min(index, len(self.entries)-1), 0)
         except ValueError as exc:
             error(self, exc)
+
+    def still_selected(self, target):
+        if target is not None and self.selected is target and self.scope is not None:
+            return True
+        self.window.message("资料已刷新，未对其他记录执行操作。请重新选择原记录。")
+        return False
 
     def gallery(self, frame=None):
         if Characters(self, frame).exec() and self.selected:
@@ -568,6 +605,7 @@ class LibraryPage(QWidget):
         self.load(0)
 
     def history(self):
+        target = self.selected
         versions = reader.versions(self.db, self.scope, self.selected["id"])
         menu = QMenu(self)
         first = self.selected.get("first_version")
@@ -583,7 +621,7 @@ class LibraryPage(QWidget):
             action = menu.addAction(f'{stamp}   ·   {name}   ·   {row["version"][:8]}   ·   {row["visible"]} 条')
             action.setData(row["version"])
         chosen = menu.exec(self.revisions.mapToGlobal(self.revisions.rect().bottomLeft()))
-        if chosen:
+        if chosen and self.still_selected(target):
             self.checking = False
             self.episode.setCurrentIndex(self.episode.findData(self.selected["id"]))
             self.refresh_checks()
@@ -595,6 +633,7 @@ class LibraryPage(QWidget):
             self.load(0)
 
     def review_menu(self):
+        target = self.selected
         menu = QMenu(self)
         correction = menu.addAction("补充或纠错…")
         reopen = menu.addAction("撤回本条核对结果") if self.selected.get("user_check") else None
@@ -602,6 +641,8 @@ class LibraryPage(QWidget):
         for title, layer in (("加密画面取样", "visual"), ("重新听音", "audio")):
             menu.addAction(title).setData(layer)
         action = menu.exec(self.review.mapToGlobal(self.review.rect().bottomLeft()))
+        if not action or not self.still_selected(target):
+            return
         if action == correction:
             return self.feedback("correction")
         if action and action == reopen:

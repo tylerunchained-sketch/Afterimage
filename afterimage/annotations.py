@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 
 from . import library as lib
@@ -25,7 +26,11 @@ def visible(db, scope, mid=None):
         for ref, entry in json.loads(payload).items():
             if scope.at is not None and ep == scope.episode and entry["end"] > scope.at:
                 continue
-            check = next((x for x in reversed(entry.get("checks", [])) if _allowed(scope, x)), None)
+            # Later knowledge wins only where it is visible. Within one boundary use the
+            # most recent decision, including an explicit withdrawal.
+            check = max((x for x in reversed(entry.get("checks", [])) if _allowed(scope, x)),
+                        key=lambda x: (x["requires"][0], math.inf if x["requires"][1] is None
+                                       else x["requires"][1]), default=None)
             roles = [x for x in entry.get("characters", []) if _allowed(scope, x) and not x.get("withdrawn")]
             info = {}
             if check and check["state"] != "open":
@@ -61,14 +66,21 @@ def _append(db, scope, ref, update):
         return result
 
 
-def check(db, scope, ref, state, comment=""):
+def _minimum(scope, visible_from):
+    # The imported episodes may only be a small subset of the work. A missing last episode
+    # must never turn a name revealed in the finale into an episode-one fact.
+    value = type(scope).parse(scope.title, visible_from) if visible_from else scope
+    return [value.episode, value.at]
+
+
+def check(db, scope, ref, state, comment="", *, visible_from=None):
     comment = comment.strip()
     if state not in STATES or (state == "correction") != bool(comment):
         raise ValueError("补充时请写明看到或听到的内容。其他选项不需要文字。")
 
     def save(entry, *_):
         reviews = entry.setdefault("checks", [])
-        mark = {"state": state, "requires": [scope.episode, scope.at]}
+        mark = {"state": state, "requires": _minimum(scope, visible_from)}
         if comment:
             mark["comment"] = comment
         if not reviews or reviews[-1] != mark:
@@ -77,7 +89,7 @@ def check(db, scope, ref, state, comment=""):
     return _append(db, scope, ref, save)
 
 
-def mark(db, scope, ref, name, at, x, y):
+def mark(db, scope, ref, name, at, x, y, *, visible_from=None):
     """An explicit user label for this image and point only. Never transfer it to another frame."""
     name = name.strip()
     if not name or not (0 <= x <= 1 and 0 <= y <= 1):
@@ -88,7 +100,7 @@ def mark(db, scope, ref, name, at, x, y):
                 "SELECT 1 FROM frames WHERE version=? AND n=? AND at=?", (version, n, at)).fetchone():
             raise ValueError("只能标记这条画面观察所用的关键帧")
         roles = entry.setdefault("characters", [])
-        role = {"name": name, "at": at, "x": x, "y": y, "requires": [scope.episode, scope.at]}
+        role = {"name": name, "at": at, "x": x, "y": y, "requires": _minimum(scope, visible_from)}
         for existing in roles:
             if not existing.get("withdrawn") and all(existing[k] == v for k, v in role.items()):
                 return existing

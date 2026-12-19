@@ -27,7 +27,7 @@ def parser():
             p.add_argument("id", type=int, help="资料库条目编号")
         if scope:
             p.add_argument("--title", required=True, help="作品名，与 works 返回值一致")
-            p.add_argument("--through", required=True, help="已看完集数、集数@时:分:秒，或已全部看完时用 end")
+            p.add_argument("--through", required=True, help="已看完集数、集数@时:分:秒，整部看完填 看完 或 end")
         return p
 
     cmd("gui", "打开桌面面板")
@@ -93,12 +93,14 @@ def parser():
     p.add_argument("ref")
     p.add_argument("state", choices=user.STATES)
     p.add_argument("--comment", default="", help="用户明确给出的补充或纠错")
+    p.add_argument("--visible-from", help="用户指定的最早可见进度，如 3 或 3@12:30。默认沿用本次范围")
     cmd("cast", "本次范围内用户已标明的角色参考图", scope=True).add_argument("--name")
     p = cmd("mark", "只记录用户已确认的本帧角色，可为人物或动物", scope=True)
     p.add_argument("ref")
     p.add_argument("--at", type=lib.seconds, required=True, help="取 get 返回的关键帧时间")
     p.add_argument("--name", required=True)
     p.add_argument("--point", nargs=2, type=float, required=True, metavar=("X", "Y"), help="左上到右下，坐标从 0 到 1")
+    p.add_argument("--visible-from", help="用户指定的最早可见进度，如 3 或 3@12:30。默认沿用本次范围")
     p = cmd("unmark", "撤回指定的角色标记，不改原图和观察", scope=True)
     p.add_argument("ref")
     p.add_argument("key", help="cast 返回的标记编号")
@@ -192,11 +194,11 @@ def read(db, a):
     if c == "checks":
         return attention.suggestions(db, scope, ids=a.id)
     if c == "check":
-        return user.check(db, scope, a.ref, a.state, a.comment)
+        return user.check(db, scope, a.ref, a.state, a.comment, visible_from=a.visible_from)
     if c == "cast":
         return user.gallery(db, scope, a.name)
     if c == "mark":
-        return user.mark(db, scope, a.ref, a.name, a.at, *a.point)
+        return user.mark(db, scope, a.ref, a.name, a.at, *a.point, visible_from=a.visible_from)
     if c == "unmark":
         return user.withdraw(db, scope, a.ref, a.key)
     if c in ("query", "context"):

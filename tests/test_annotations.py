@@ -58,9 +58,34 @@ class AnnotationTests(SyntheticLibrary):
         with self.assertRaises(ValueError):
             self.cli("check", self.ref, "seen", "--comment", "另写的内容")
 
+    def test_complete_scope_does_not_infer_the_final_episode_from_partial_imports(self):
+        self.cli("mark", self.ref, "--name", "最后揭晓", "--at", "1", "--point", ".4", ".5", through="看完")
+        self.cli("mark", self.ref, "--name", "普通称呼", "--at", "2", "--point", ".5", ".5",
+                 "--visible-from", "1", through="end")
+        self.cli("check", self.ref, "correction", "--comment", "较晚才知道", "--visible-from", "10@2", through="看完")
+        self.assertEqual(set(self.cli("cast", through="1")), {"普通称呼"})
+        self.assertNotIn("最后揭晓", str(self.cli("get", self.ref, through="10")))
+        self.assertNotIn("较晚才知道", str(self.cli("get", self.ref, through="10@1.9")))
+        self.assertIn("较晚才知道", str(self.cli("get", self.ref, through="10@2")))
+        self.assertIn("最后揭晓", self.cli("cast", through="end"))
+        self.assertIn("最后揭晓", self.cli("cast", through="全部看完"))
+        self.assertFalse(self.cli("cast", through="1@3.5"))
+
+    def test_earlier_acknowledgement_does_not_overwrite_later_correction(self):
+        self.cli("check", self.ref, "correction", "--comment", "后来的信息", through="2@4")
+        self.cli("check", self.ref, "seen", through="1")
+        self.assertEqual(self.cli("get", self.ref, through="1")["items"][0]["user_check"]["state"], "seen")
+        self.assertFalse(self.cli("query", "--search", "后来的信息", through="2@3")["items"])
+        self.assertTrue(self.cli("query", "--search", "后来的信息", through="2@4")["items"])
+        self.cli("check", self.ref, "open", through="2@4")
+        self.assertNotIn("user_check", self.cli("get", self.ref, through="2")["items"][0])
+        plan = storage.preview(self.db, "甲")
+        self.assertEqual(plan["counts"]["user_checks"], 3)
+
     def test_label_survives_reanalysis_offline_and_verified_backup(self):
         preview = storage.preview(self.db, "甲")
         user.mark(self.db, self.early, self.ref, "猫", 1., .3, .5)
+        self.assertEqual(storage.preview(self.db, "甲")["counts"]["character_marks"], 1)
         with self.assertRaises(ValueError):
             storage.remove(self.db, "甲", None, preview["preview_id"], no_backup=True)
         lib.reset(self.db, self.mid, "visual")
@@ -95,6 +120,15 @@ class AnnotationTests(SyntheticLibrary):
         self.assertEqual(len(self.cli("checks", through="1")), 15)
         self.cli("check", picks[-1]["ref"], "open")
         self.assertEqual(self.cli("checks"), picks[-1:])
+
+    def test_other_timeline_corrections_do_not_spend_suggestion_slots(self):
+        self.doubts(["图二文字模糊"]*36, step=65)
+        shown = self.cli("checks")
+        self.assertEqual(len(shown), 15)
+        version = self.ref.split("/")[0]
+        for n in range(20, 36):
+            user.check(self.db, self.late, f"{version}/{n}", "correction", "补充")
+        self.assertEqual(self.cli("checks"), shown)
 
     def test_only_persisting_questions_after_automatic_review(self):
         self.doubts(["文字", "画外的动作", "人物身份", "无明显模糊细节", "手势", "手势"])

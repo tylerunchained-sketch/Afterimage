@@ -48,7 +48,7 @@ def _rows(db, table, selection):
 
 
 def _fingerprint(db, selection):
-    counts, files = {}, set()
+    counts, files = {"user_checks": 0, "character_marks": 0}, set()
     digest = hashlib.sha256()
     for table in _TABLES:
         counts[table] = 0
@@ -58,6 +58,10 @@ def _fingerprint(db, selection):
             counts[table] += 1
             if table == "frames":
                 files.add(row["file"])
+            elif table == "media":
+                for entry in json.loads(row["info"]).get("annotations", {}).values():
+                    counts["user_checks"] += len(entry.get("checks", ()))
+                    counts["character_marks"] += len(entry.get("characters", ()))
     return digest.hexdigest(), counts, files
 
 

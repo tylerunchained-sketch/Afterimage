@@ -1,10 +1,10 @@
 import os
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
 from afterimage import annotations as user, characters, desktop, library as lib, reader, ui
 from .test_storage import SyntheticLibrary
@@ -62,6 +62,8 @@ class ReviewUI(SyntheticLibrary):
 
     def test_mark_frame_then_search_and_withdraw(self):
         p = self.page
+        p.through.setText("看完")
+        p.confirm()
         p.next_image.click()
         scope, frame = p.scope, p.frames[p.index]
         dlg = characters.Characters(p, frame)
@@ -72,9 +74,12 @@ class ReviewUI(SyntheticLibrary):
         self.assertFalse(dlg.result())
         QTest.mouseClick(dlg.photo, Qt.LeftButton, pos=dlg.photo.rect().center())
         dlg.name.setCurrentText("棕兔")
+        self.assertEqual(dlg.visible_from.placeholderText(), "整部看完后")
+        dlg.visible_from.setText("1")
         dlg.save()
         self.assertTrue(dlg.result())
         label = user.gallery(self.db, scope)["棕兔"][0]
+        self.assertIn("棕兔", user.gallery(self.db, reader.Scope("甲", 1)))
         self.assertEqual(label["at"], frame["at"])
         self.assertAlmostEqual(label["x"], .5, places=2)
         p.filter.setText("棕兔")
@@ -97,7 +102,7 @@ class ReviewUI(SyntheticLibrary):
         p.context.click()
         self.assertFalse(p.checking)
         p.checks.click()
-        with patch("afterimage.viewer.QInputDialog.getMultiLineText", return_value=("桌上的物品未动", True)):
+        with patch.object(p, "correction_dialog", return_value=("桌上的物品未动", "")):
             p.correct.click()
         self.assertFalse(p.checking)
         self.assertIn("用户补充", p.raw.toPlainText())
@@ -105,3 +110,62 @@ class ReviewUI(SyntheticLibrary):
         self.assertNotIn("未动", raw["evidence"]["raw"])
         self.assertNotIn("未动", raw["text"])
         self.assertEqual(raw["user_check"]["comment"], "桌上的物品未动")
+
+    def test_refresh_during_input_never_writes_another_record(self):
+        p = self.page
+        self.record(self.add(ep=2), "blue")
+        self.record(self.add("乙"), "red")
+        p.through.setText("2")
+        p.confirm()
+        p.results.setCurrentCell(1, 0)
+        self.assertEqual(p.selected["episode"], 2)
+
+        def remove_elsewhere():
+            self.remove("乙")
+            self.window.refresh()
+            return "不应写给第一条", ""
+        with patch.object(p, "correction_dialog", side_effect=remove_elsewhere):
+            p.feedback("correction")
+        self.assertEqual(p.selected["episode"], 1)
+        self.assertFalse(user.visible(p.db, p.scope))
+        p.results.setCurrentCell(1, 0)
+
+        def refresh_with_menu(parent):
+            menu = QMenu(parent)
+            proxy = Mock(wraps=menu)
+            def choose(*_):
+                action = menu.actions()[-1]
+                p.confirm()
+                return action
+            proxy.exec.side_effect = choose
+            return proxy
+        with patch("afterimage.viewer.QMenu", side_effect=refresh_with_menu), \
+                patch.object(reader, "review") as submitted:
+            p.review_menu()
+            submitted.assert_not_called()
+            p.results.setCurrentCell(1, 0)
+            p.history()
+        self.assertIsNone(p.version)
+        self.assertIsNone(p.selected.get("user_check"))
+
+    def test_queue_edits_merge_only_independent_changes(self):
+        queue = self.window.queue
+        mid = queue.current()["id"]
+        def edit_elsewhere(parent, rows, _):
+            lib.edit(self.db, mid, mode="deep", visual_type="animation")
+            rows[0]["title"] = "标题变更"
+            return type("Accepted", (), {"exec": lambda _: True})()
+        with patch("afterimage.queue_page.importer.ImportDialog", side_effect=edit_elsewhere):
+            queue.edit()
+        now = queue.current()
+        self.assertEqual((now["title"], now["mode"], now["visual_type"]), ("标题变更", "deep", "animation"))
+        def conflict(parent, rows, _):
+            lib.edit(self.db, mid, visual_type="live")
+            rows[0]["visual_type"] = "general"
+            return type("Accepted", (), {"exec": lambda _: True})()
+        with patch("afterimage.queue_page.importer.ImportDialog", side_effect=conflict), \
+                patch("afterimage.queue_page.error") as report:
+            queue.edit()
+            report.assert_called_once()
+        queue.refresh()
+        self.assertEqual(queue.current()["visual_type"], "live")

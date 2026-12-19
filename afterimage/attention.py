@@ -89,12 +89,10 @@ def suggestions(db, scope, *, ids=None):
             minute = item["start"] // 60
             (rest if minute in minutes else picks).append(item)
             minutes.add(minute)
-        ordered = picks + rest
-        handled = {r["ref"] for r in ordered
-                   if any("user_check" in marks.get(r[key], {}) for key in ("ref", "first_ref"))}
-        limit = max(0, PER_EPISODE - len(handled))
-        for item in [r for r in ordered if r["ref"] not in handled][:limit]:
+        for item in (picks + rest)[:PER_EPISODE]:
             if ids is not None and item["id"] not in ids:
+                continue
+            if any("user_check" in marks.get(item[key], {}) for key in ("ref", "first_ref")):
                 continue
             output.append(item)
     return sorted(output, key=lambda x: (x["episode"], x["start"]))
