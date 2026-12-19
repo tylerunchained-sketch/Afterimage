@@ -46,7 +46,8 @@ class AgentTests(FilmCase):
                                  "--raw", raw=True).startswith(b"RIFF"))
         self.assertTrue(self.cli("review", mid, *scope, "--from", "0", "--to", "2", "--layer", "visual"))
         self.cli("start", "--foreground")
-        self.assertEqual(len(self.cli("query", *scope, "--reviews", "only")["items"]), 1)
+        shots = self.cli("query", *scope, "--reviews", "only")["items"]
+        self.assertEqual([(r["start"], r["end"]) for r in shots], [(0., .52), (.52, .56), (.56, 2.)])
         self.assertFalse(self.cli("query", "--title", "海岸", "--through", "2@0.8",
                                   "--reviews", "first")["items"])
         self.assertEqual(len(self.cli("versions", mid, *scope)), 3)

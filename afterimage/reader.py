@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import library as lib
+from .observations import UNCERTAIN, brief, visual_text
 
 UNAVAILABLE = "指定范围内没有可用记录"
 
@@ -88,8 +89,14 @@ def _present(db, row, detail, low=0., high=math.inf):
               "layer": row["layer"], "start": row["start"], "end": row["end"], "text": row["brief"]}
     if row["parent"]:
         result.update(review=True, first_version=row["parent"], reason=row["reason"])
+    flags = json.loads(row["flags"]) if row["flags"] else []
     if row["layer"] == "visual":
-        result["text"] = lib.local_people(result["text"])
+        visible = row["visible"]
+        if visible is None:
+            visible, guessed = visual_text(row["unfiltered"] or row["brief"])
+            if guessed and UNCERTAIN not in flags:
+                flags.append(UNCERTAIN)
+        result["text"] = brief(visible)
     if row["start"] < low or row["end"] > high:
         result["overlaps_edge"] = True
     if row["kind"] in ("asr", "text"):
@@ -97,7 +104,6 @@ def _present(db, row, detail, low=0., high=math.inf):
         result["track"] = row["track"]
         if row["style"]:
             result["style"] = row["style"]
-    flags = json.loads(row["flags"]) if row["flags"] else []
     if (row["kind"] in ("audio", "asr") and lib.BAD_CLOCK not in flags
             and lib.outside_clip(row["brief"], row["end"] - row["start"])):
         flags.append(lib.BAD_CLOCK)
@@ -107,6 +113,7 @@ def _present(db, row, detail, low=0., high=math.inf):
         result["evidence"] = json.loads(row["body"])
         result["origin"] = json.loads(row["provenance"])
         if row["layer"] == "visual":
+            result["evidence"]["visible"] = visible
             root = lib.home_of(db)
             result["frames"] = [{"at": f["at"], "path": str(root / f["file"])}
                                 for f in db.execute("SELECT at,file FROM frames WHERE version=? AND n=? ORDER BY at",
@@ -175,14 +182,22 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         predicates.append("n.end<=?" if strict else "n.start<?")
         params.append(end)
     if search:
-        predicates.append("""(instr(lower(n.brief),lower(?))>0 OR
-                              instr(lower(json_extract(n.body,'$.raw')),lower(?))>0)""")
+        # Old libraries retain their original responses. Filter them on read, without a migration.
+        db.create_function("visual_excerpt", 1, lambda value: visual_text(value)[0], deterministic=True)
+        predicates.append("""CASE WHEN r.layer='visual' THEN
+            instr(lower(coalesce(json_extract(n.body,'$.visible'),
+                         visual_excerpt(coalesce(json_extract(n.body,'$.raw'),n.brief)))),lower(?))>0
+            ELSE instr(lower(n.brief),lower(?))>0 OR instr(lower(json_extract(n.body,'$.raw')),lower(?))>0 END""")
+        params.append(search)
         params.extend((search, search))
     sql = """ FROM media m JOIN runs r ON r.media=m.id JOIN notes n ON n.version=r.version WHERE """ + \
           " AND ".join(predicates)
     fields = """m.ep,r.media,r.layer,r.parent,r.reason,n.version,n.n,n.start,n.end,n.brief,
         json_extract(r.provenance,'$.kind') kind,json_extract(n.body,'$.style') style,
-        json_extract(n.body,'$.track') track,json_extract(n.body,'$.flags') flags"""
+        json_extract(n.body,'$.track') track,json_extract(n.body,'$.flags') flags,
+        json_extract(n.body,'$.visible') visible,
+        CASE WHEN r.layer='visual' AND json_extract(n.body,'$.visible') IS NULL
+             THEN json_extract(n.body,'$.raw') END unfiltered"""
     if detail:
         fields += ",n.body,r.provenance"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"

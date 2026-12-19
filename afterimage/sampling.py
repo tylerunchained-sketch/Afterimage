@@ -20,7 +20,7 @@ def profile(mode, layer, review=False):
     if layer == "visual":
         span, frames, width = PROFILES[mode][layer]
         if review:
-            span, frames, width = span * .48, frames + 1, max(width, 1280)
+            return {"window": span * .48, "frames": frames + 1, "width": 1920, "per_shot": True}
         return {"window": span, "frames": frames, "width": width}
     return {"window": PROFILES[mode]["audio"] * (.55 if review else 1.)}
 
@@ -96,7 +96,7 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
             active = motion / max(1, len(buf))
             target = span * (.72 if active > 8 else 1 if active > 2.5 else 1.2)
             pause = age >= target * .76 and round(t * 5) in boundaries
-            if buf and ((cut and (cuts + 1 >= count or age >= target * .60)) or
+            if buf and ((cut and (cfg.get("per_shot") or cuts + 1 >= count or age >= target * .60)) or
                         ((pause or age >= target) and stop - t > .85) or age >= span * 1.42):
                 yield start, t, *choose(buf, count)
                 buf, cuts, motion, start = [], 0, 0., t

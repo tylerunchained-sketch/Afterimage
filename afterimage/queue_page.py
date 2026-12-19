@@ -215,9 +215,8 @@ class QueuePage(QWidget):
     def run(self):
         try:
             self.refresh()
-            if self.report["blocked"] and not self.report["ready"]:
-                if not self.resolve_waiting(start=True):
-                    return
+            if self.report["blocked"] and not self.report["ready"] and not self.resolve_waiting(start=True):
+                return
             worker.start(self.db)
             self.window.refresh()
         except Exception as exc:

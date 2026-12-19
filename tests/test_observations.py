@@ -1,0 +1,45 @@
+from unittest.mock import Mock
+
+from afterimage import library as lib, pipeline, reader
+from afterimage.observations import UNCERTAIN, visual_text
+from .support import FilmCase
+
+
+class ObservationTests(FilmCase):
+    def test_separate_guesses_and_keep_screen_text(self):
+        shot = "画面\n前景有数道竖条，可能是栅栏。后面可见浅色长桌。\n"
+        raw = shot * 3 + "**画面文字**：可能是春天\n标签：长桌、监狱\n需复核：是否是院墙"
+        visible, guessed = visual_text(raw)
+        self.assertTrue(guessed)
+        self.assertEqual(visible, "前景有数道竖条。后面可见浅色长桌。\n画面文字：可能是春天")
+        engine = Mock()
+        engine.ask.return_value = {"raw": raw}
+        result = pipeline.analyze(engine, {"model": "fixture"}, "visual", 0, 2, [], {}, lambda: None)
+        self.assertEqual(result["raw"], raw)
+        self.assertEqual(result["visible"], visible)
+        self.assertIn(UNCERTAIN, result["flags"])
+        self.assertEqual(visual_text("画面：人物A抬手。\n画面文字：角色A"), ("本镜头人物抬手。\n画面文字：角色A", False))
+
+    def test_legacy_and_new_text_search_use_the_same_evidence(self):
+        self.add(self.film())
+        lib.put(self.db, "intent", "run")
+        item = lib.claim(self.db)
+        lib.begin_run(self.db, item, {"kind": "visual"})
+        raw = "画面：镜头左边有红色圆点。疑似交通信号灯。\n画面文字：出口\n标签：码头、红色圆点"
+        visible = visual_text(raw)[0]
+        with lib.transaction(self.db):
+            lib.record(self.db, item, 0, 0, 2, raw, {"raw": raw})
+            lib.record(self.db, item, 1, 2, 4, visible, {"raw": raw, "visible": visible, "flags": [UNCERTAIN]})
+        lib.finish(self.db, item, "done")
+        scope = reader.Scope("海岸", 1)
+        for term in ("码头", "信号灯"):
+            self.assertFalse(reader.query(self.db, scope, search=term)["items"])
+        for term in ("圆点", "出口"):
+            rows = reader.query(self.db, scope, search=term)["items"]
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertNotIn("信号灯", row["text"])
+                self.assertIn(UNCERTAIN, row["flags"])
+                item = reader.query(self.db, scope, ref=row["ref"])["items"][0]
+                self.assertEqual(item["evidence"]["raw"], raw)
+                self.assertEqual(item["evidence"]["visible"], visible)

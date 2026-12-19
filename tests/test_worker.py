@@ -31,7 +31,10 @@ class WorkerTests(FilmCase):
         calls = self.calls()
         self.assertEqual(len({c[0] for c in calls}), 1)
         self.assertEqual(calls[0][1:3], ["visual", False])
-        self.assertEqual(calls[1][1:3], ["visual", True])
+        # A second look changes the frames, without hinting at the previous interpretation.
+        self.assertEqual(calls[1][1:3], ["visual", False])
+        self.assertEqual(models.build_request({"model": "fixture"}, "visual", 0, 1, [], True)["messages"],
+                         models.build_request({"model": "fixture"}, "visual", 0, 1, [])["messages"])
         self.assertEqual(calls[-1][1], "audio")
         self.assertEqual(self.db.execute("SELECT count(*) FROM runs WHERE parent IS NOT NULL").fetchone()[0], 1)
         for row in self.db.execute("SELECT * FROM frames"):

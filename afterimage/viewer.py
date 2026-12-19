@@ -80,6 +80,7 @@ class LibraryPage(QWidget):
         self.hd = button("高清帧", self.high_res)
         self.review = button("复核…", self.review_menu)
         self.revisions = button("历史", self.history, "link")
+        self.original = button("模型原文", self.show_original, "link")
         self.context = button("看前后", self.around, "link")
         scope_bar = panel(
             box(label("作品"), self.work, label("本次看到"), self.through, button("确认范围", self.confirm, "primary")),
@@ -87,7 +88,7 @@ class LibraryPage(QWidget):
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
                       button("查找", self.search), button("概览", lambda: self.search(True)))
         left = panel(self.results, box(self.page, None, self.back, self.forward), margin=10, gap=4)
-        right = panel(box(self.heading, None, self.context, self.revisions, gap=4),
+        right = panel(box(self.heading, None, self.original, self.context, self.revisions, gap=2),
                       self.source, self.raw, self.preview,
                       box(self.prev_image, None, self.frametime, None, self.next_image, gap=5),
                       box(self.begin, label("至"), self.end),
@@ -232,6 +233,7 @@ class LibraryPage(QWidget):
         valid = 0 <= n < len(self.entries)
         self.stop_audio()
         self.selected = None
+        self.original.hide()
         self.frames = []
         for w in (self.begin, self.end, self.revisions, self.hd, self.review, self.context, self.audio):
             w.setEnabled(valid)
@@ -247,11 +249,13 @@ class LibraryPage(QWidget):
                 name = "机器听写" if record.get("source") == "asr" else lib.LABELS[kind]
                 self.heading.setText(f"第 {row['episode']} 集 · {name}" + ("复核" if record.get("review") else ""))
                 evidence = record["evidence"]
-                text = evidence.get("raw", record["text"])
-                self.raw.setPlainText(lib.local_people(text) if kind == "visual" else text)
+                self.raw.setPlainText(evidence.get("visible", evidence.get("raw", record["text"])))
+                self.original.setVisible(kind == "visual" and "raw" in evidence)
                 tags = [record["origin"].get("model", ""), record.get("style", ""), record.get("reason", ""),
                         *record.get("flags", []), "跨查询边界" if row.get("overlaps_edge") else ""]
                 tooltip = record["ref"]
+                if kind == "visual":
+                    tags.append("模型观察，细节请对照取样帧")
                 if kind == "audio":
                     tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
                     changes = evidence.get("level_rises_relative", [])
@@ -270,6 +274,17 @@ class LibraryPage(QWidget):
                 self.begin.setText(lib.stamp(max(0., row["start"])))
                 self.end.setText(lib.stamp(row["end"]))
         self.show_frame(0)
+
+    def show_original(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("模型原文 · 包含未核实的推断和标签")
+        raw = QPlainTextEdit(dlg)
+        raw.setReadOnly(True)
+        raw.setPlainText(self.selected["evidence"]["raw"])
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(raw)
+        dlg.resize(620, 460)
+        dlg.exec()
 
     def show_frame(self, index):
         self.index = max(0, min(len(self.frames) - 1, index))

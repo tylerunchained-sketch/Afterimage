@@ -1,0 +1,55 @@
+"""Derive searchable excerpts without changing what the model actually returned."""
+import re
+
+from .library import local_people
+
+_HEADER = re.compile(r"^[#*「【\s-]*(画面文字|画面|标签|需复核|推测|猜测)[」】* \t]*(?:[：:][ \t*]*|$)")
+_GUESS = re.compile(r"可能是|疑似|似乎是|好像是|看起来像|推测|猜测|应该是|或许是|无法确认是否|不确定是否")
+UNCERTAIN = "有推测，仅保留在模型原文中"
+
+
+def visual_text(raw):
+    """Keep legible text verbatim. Tags cannot supply a new object or location."""
+    sections = []
+    mode = "画面"
+    guessed = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if heading := _HEADER.match(line):
+            mode, line = heading[1], line[heading.end():].strip()
+            if mode != "标签":
+                sections.append((mode, []))
+        if not line or mode in ("标签", "需复核"):
+            continue
+        if mode in ("猜测", "推测"):
+            guessed = True
+            continue
+        if mode == "画面":
+            kept = []
+            for part in re.split(r"(?<=[。！？])", line):
+                if match := _GUESS.search(part):
+                    guessed = True
+                    stop = max(part.rfind(mark, 0, match.start()) for mark in "，,；;")
+                    if stop > 0:
+                        kept.append(part[:stop] + "。")
+                else:
+                    kept.append(part)
+            line = "".join(kept).strip()
+        if line:
+            if not sections:
+                sections.append((mode, []))
+            sections[-1][1].append(line)
+    blocks = []
+    for title, lines in sections:
+        if not lines:
+            continue
+        body = "\n".join(lines)
+        block = "画面文字：" + body if title == "画面文字" else local_people(body)
+        if not blocks or block != blocks[-1]:
+            blocks.append(block)
+    return "\n".join(blocks) or "没有可直接摘录的画面描述，请核对关键帧", guessed
+
+
+def brief(text):
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= 120 else text[:119] + "…"

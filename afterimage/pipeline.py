@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from . import library as lib, media, models, sampling
+from .observations import UNCERTAIN, brief, visual_text
 
 REVISION = 1
 
@@ -79,15 +80,6 @@ def doubts(kind, result):
     return flags
 
 
-def brief(text):
-    # Keep the full raw response verbatim, including the parts omitted here.
-    text = re.sub(r"\s+", " ", text).strip()
-    tags = re.search(r"标签[：:*\s]+(.+?)(?:需复核|$)", text)
-    if len(text) <= 120:
-        return text
-    return text[:96] + "…" + (" · " + tags[1].strip()[:55] if tags else "")
-
-
 def observe(engine, spec, kind, start, end, payload, check, *, review=False):
     """Bound retries per window. A retry never writes a second record for the same input."""
     for attempt in range(3):
@@ -109,8 +101,17 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
         info = json.loads(item["info"])
         for a, b, chosen, cuts in sampling.visual_windows(
                 item["path"], info, params, check, boundaries, start=start, stop=stop):
-            images = [(sample.time, sampling.jpeg(sample.frame, params["width"])) for sample in chosen]
-            yield a, b, images, {"cuts": cuts}
+            # Keep all the selected frames, splitting full-HD reviews into balanced requests.
+            groups = 1
+            if params.get("per_shot"):
+                pixels = sum(s.frame.width * s.frame.height for s in chosen)
+                groups = min(len(chosen), 1 + (pixels - 1) // (3 * 1920 * 1080))
+            for i in range(groups):
+                lo, hi = i * len(chosen) // groups, (i + 1) * len(chosen) // groups
+                images = [(s.time, sampling.jpeg(s.frame, None if params.get("per_shot") else params["width"]))
+                          for s in chosen[lo:hi]]
+                yield (a if not lo else chosen[lo].time, b if hi == len(chosen) else chosen[hi].time,
+                       images, {"cuts": cuts})
     else:
         yield from sampling.audio_windows(item["path"], item["track"], params, check, start=start, stop=stop)
 
@@ -124,6 +125,12 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False):
     result = observe(engine, spec, kind, a, b, payload, check, review=review)
     result.update(facts, method="model")
     result["flags"] = doubts(kind, result)
+    if kind == "visual":
+        text, guessed = visual_text(result["raw"])
+        if text != result["raw"]:
+            result["visible"] = text
+        if guessed:
+            result["flags"].append(UNCERTAIN)
     if kind in ("audio", "asr") and lib.outside_clip(result["raw"], b - a):
         result["flags"].append(lib.BAD_CLOCK)
     return result
@@ -198,7 +205,7 @@ def process(db, home, item, engine, check):
         if kind != "asr" and not review and cfg.get("auto_review", True) and result["flags"]:
             follow = "、".join(result["flags"])
         with lib.transaction(db):
-            text = lib.local_people(result["raw"]) if kind == "visual" else result["raw"]
+            text = result.get("visible", result["raw"])
             lib.record(db, item, n, a, b, brief(text), result, time.monotonic() - before,
                        frames=frames, review=follow)
         before = time.monotonic()
