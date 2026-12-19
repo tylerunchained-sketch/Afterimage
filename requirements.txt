@@ -1,0 +1,4 @@
+av==19.1.0
+numpy==2.5.5
+Pillow==13.0.0
+PySide6-Essentials==6.12.1
