@@ -110,6 +110,8 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
                 images = [(s.time, sampling.jpeg(s.frame, None if params.get("per_shot") else params["width"]))
                           for s in chosen[lo:hi]]
                 facts = {"cuts": cuts}
+                if params.get("changes") and (changes := sampling.local_changes(chosen, cuts)):
+                    facts["changes"] = changes
                 if detail and not lo:
                     frame = chosen[0].original
                     images[0] = chosen[0].time, sampling.jpeg(frame, 1920 if frame.width > 1920 else None)
@@ -128,10 +130,14 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, vi
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
     if "detail_at" in facts:
         visual_type = "detail"
+    elif visual_type == "animation" and facts.get("changes") and (
+            facts.get("cuts") or len(facts["changes"]) > 1):
+        visual_type = "motion"
     result = observe(engine, spec, kind, a, b, payload, check, review=review, visual_type=visual_type)
     result.update(facts, method="model")
     result["flags"] = doubts(kind, result)
     if kind == "visual":
+        result["visual_prompt"] = visual_type
         text, guessed = visual_text(result["raw"])
         if text != result["raw"]:
             result["visible"] = text
@@ -174,6 +180,17 @@ def _source(db, item, check):
             db.execute("UPDATE media SET sha=? WHERE id=?", (item["sha"], item["id"]))
 
 
+def _spans(ranges):
+    """Seek once for adjoining shots. The visual sampler still splits at every cut."""
+    start, stop = ranges[0]
+    for a, b in ranges[1:]:
+        if a != stop:
+            yield start, stop
+            start = a
+        stop = b
+    yield start, stop
+
+
 def process(db, home, item, engine, check):
     kind = kind_for(item)
     review = bool(item["parent"])
@@ -207,8 +224,10 @@ def process(db, home, item, engine, check):
         else:
             provenance["visual_type"] = visual_type
             if not review:
-                params["detail"] = True
+                params.update(detail=True, changes=True)
                 provenance["detail_prompt"] = lib.key(models.VISUAL["detail"])
+                if visual_type == "animation":
+                    provenance["motion_prompt"] = lib.key(models.VISUAL["motion"])
             if focus:
                 provenance["focus"] = focus
                 params.update(focused=True, frames=3 if item["mode"] == "standard" else 6)
@@ -229,7 +248,7 @@ def process(db, home, item, engine, check):
         return
     before = time.monotonic()
     def segments():
-        for left, right in ranges:
+        for left, right in _spans(ranges):
             if right > cursor:
                 yield from windows(item, kind, params, check, max(cursor, left), right, boundaries)
 
@@ -277,7 +296,7 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
     spec = resolve(models.settings(home), kind)
     params = sampling.profile(mode, kind)
     if kind == "visual":
-        params["detail"] = True
+        params.update(detail=True, changes=True)
     observations = []
     with exclusive(home, "engine"):
         engine = models.Engine(Meter(gpu))

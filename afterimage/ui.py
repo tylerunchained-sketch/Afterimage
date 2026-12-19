@@ -25,6 +25,8 @@ QFrame#rail {background:#17283a;}
                    padding:11px 14px;border-radius:8px;}
 #rail QPushButton:hover {background:#20384a;color:white;}
 #rail QPushButton:checked {background:#244c52;color:#a1f0d8;font-weight:600;}
+#rail QPushButton#hint {color:#ffdb96;background:#373a3c;border-left:3px solid #d4a962;font-size:14px;}
+#rail QPushButton#hint:hover {color:#ffebc3;background:#474646;}
 #rail QCheckBox {color:#bfd0dd;font-size:13px;}
 #rail QFrame#line {background:#314455;max-height:1px;}
 QPushButton {border:1px solid #d6dee6;background:#fff;border-radius:7px;
@@ -36,6 +38,8 @@ QPushButton#primary {color:#fff;background:#087864;border:1px solid #087864;font
 QPushButton#primary:hover {background:#056653;}
 QPushButton#link {border:1px solid transparent;color:#087864;background:transparent;padding:6px 9px;}
 QPushButton#link:hover {background:#e2f2ee;}
+QPushButton#suggestion {background:#fff3d8;color:#814b0b;border-color:#f1d49b;font-size:13px;font-weight:600;padding:5px 11px;}
+QPushButton#suggestion:hover {background:#ffe6ac;border-color:#d6a249;}
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#link:disabled {background:#edf1f3;color:#8997a7;border-color:#e1e7eb;}
 QLineEdit,QSpinBox,QComboBox,QPlainTextEdit,QListWidget,QTextBrowser,QTextEdit {
     padding:7px 10px; border:1px solid #d6dee6; background:white; border-radius:6px; selection-background-color:#126d62;}

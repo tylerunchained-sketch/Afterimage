@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from . import library as lib
+from . import annotations, library as lib
 from .observations import UNCERTAIN, brief, visual_text
 
 UNAVAILABLE = "指定范围内没有可用记录"
@@ -101,7 +101,8 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
     result = {"ref": f'{row["version"]}/{row["n"]}', "id": row["media"], "episode": row["ep"],
               "layer": row["layer"], "start": row["start"], "end": row["end"], "text": row["brief"]}
     if row["parent"]:
-        result.update(review=True, first_version=row["parent"], reason=row["reason"])
+        result.update(review=True, first_version=row["parent"],
+                      reason=row["reason"] if row["whole_review"] else "独立复核")
     flags = json.loads(row["flags"]) if row["flags"] else []
     if row["replaced"]:
         result["superseded"] = True
@@ -113,8 +114,10 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
             if guessed and UNCERTAIN not in flags:
                 flags.append(UNCERTAIN)
         result["text"] = visible if notes else brief(visible)
-        if notes and row["cuts"]:
-            result["cuts"] = json.loads(row["cuts"])
+        if notes:
+            for field in ("cuts", "changes"):
+                if row[field] and row[field] != "[]":
+                    result[field] = json.loads(row[field])
     elif notes:
         result["text"] = row["full_text"] or result["text"]
     if row["start"] < low or row["end"] > high:
@@ -132,6 +135,8 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
     if detail:
         result["evidence"] = json.loads(row["body"])
         result["origin"] = json.loads(row["provenance"])
+        if row["parent"] and not row["whole_review"]:
+            result["origin"].pop("focus", None)
         if row["layer"] == "visual":
             result["evidence"]["visible"] = visible
             root = lib.home_of(db)
@@ -203,6 +208,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     if end is not None:
         predicates.append("n.end<=?" if strict else "n.start<?")
         params.append(end)
+    marks = annotations.visible(db, scope, mid)
     if search:
         # Old libraries retain their original responses. Filter them on read, without a migration.
         db.create_function("visual_excerpt", 1, lambda value: visual_text(value)[0], deterministic=True)
@@ -211,9 +217,14 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
                          visual_excerpt(coalesce(json_extract(n.body,'$.raw'),n.brief)))),lower(?))>0
             ELSE instr(lower(n.brief),lower(?))>0 OR instr(lower(json_extract(n.body,'$.raw')),lower(?))>0 END""")
         params.extend((search, search, search))
+        marked = list(annotations.matches(marks, search))
+        if marked:
+            predicates[-1] = "(" + predicates[-1] + " OR n.version||'/'||n.n IN (SELECT value FROM json_each(?)))"
+            params.append(lib.pack(marked))
     sql = """ FROM media m JOIN runs r ON r.media=m.id JOIN notes n ON n.version=r.version WHERE """ + \
           " AND ".join(predicates)
     fields = """m.ep,r.media,r.layer,r.parent,r.reason,n.version,n.n,n.start,n.end,n.brief,
+        (m.ep<? OR ? IS NULL OR r.hi<=?) whole_review,
         json_extract(r.provenance,'$.kind') kind,json_extract(n.body,'$.style') style,
         json_extract(n.body,'$.track') track,json_extract(n.body,'$.flags') flags,
         json_extract(n.body,'$.visible') visible,
@@ -222,7 +233,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     if detail:
         fields += ",n.body,r.provenance"
     if notes:
-        fields += """,json_extract(n.body,'$.cuts') cuts,
+        fields += """,json_extract(n.body,'$.cuts') cuts,json_extract(n.body,'$.changes') changes,
             CASE WHEN r.layer='audio' OR json_extract(r.provenance,'$.kind')='asr'
             THEN json_extract(n.body,'$.raw') END full_text"""
     fields += "," + (_REPLACED if version or reviews is not None else "0") + " AS replaced"
@@ -233,9 +244,11 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         params.append(lib.pack(picks))
         offset = 0
     statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
-    rows = db.execute(statement, [*params, limit + 1, offset]).fetchall()
+    rows = db.execute(statement, [scope.episode, scope.at, scope.at, *params, limit + 1, offset]).fetchall()
     result = [_present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
               for row in rows[:limit]]
+    for item in result:
+        item.update(marks.get(item["ref"], {}))
     return {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
             "sampled": bool(picks)}
 

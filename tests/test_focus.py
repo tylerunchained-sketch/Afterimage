@@ -1,13 +1,43 @@
 import json
 from unittest.mock import Mock, patch
 
+import av
+import numpy as np
+
 from afterimage import library as lib, models, pipeline, progress, reader, recheck, sampling, worker
 from afterimage.__main__ import execute, parser
 from .test_storage import SyntheticLibrary, jpeg
 
 
 class FocusTests(SyntheticLibrary):
+    def test_local_change_is_a_hint_not_an_observation(self):
+        still = np.zeros((46, 80), dtype="uint8")
+        hand = still.copy()
+        hand[1:12, 20:30] = 220
+        flash = np.full_like(hand, 220)
+        def pick(arrays):
+            return [sampling.Sample(i, av.VideoFrame.from_ndarray(a, format="gray"), 0)
+                    for i, a in enumerate(arrays)]
+        clip = pick([still, hand, still])
+        self.assertEqual(sampling.local_changes(clip, []), [1, 2])
+        self.assertFalse(sampling.local_changes(clip, [1, 2]))
+        self.assertFalse(sampling.local_changes(pick([still, flash]), []))
+        def reply(*args, **kwargs):
+            return {"raw": "白色物件", "elapsed": .1}
+        engine = Mock()
+        engine.ask.side_effect = reply
+        for style, expected in (("animation", "motion"), ("general", "general"), ("live", "live")):
+            result = pipeline.analyze(engine, {"model": "fixture"}, "visual", 0, 3, [], {"changes": [1, 2]},
+                                      lambda: None, visual_type=style)
+            self.assertEqual(result["visual_prompt"], expected)
+            self.assertEqual(result["raw"], "白色物件")
+            self.assertFalse(result["flags"])
+        result = pipeline.analyze(engine, {"model": "fixture"}, "visual", 0, 3, [],
+                                  {"detail_at": 0, "changes": [1,2]}, lambda: None, visual_type="animation")
+        self.assertEqual(result["visual_prompt"], "detail")
+
     def test_targeting_and_ambiguous_references(self):
+        self.assertEqual(list(pipeline._spans([[1, 3], [3, 5], [8, 9]])), [(1, 5), (8, 9)])
         def target(reason, mode="standard"):
             raw = "画面：蓝色背景\n需复核：" + reason
             obj = {"raw": raw, "cuts": [11, 12]}
@@ -116,11 +146,12 @@ class FocusTests(SyntheticLibrary):
     def test_cost_bounded_reading_and_shot_comparison(self):
         self.record(self.add(), "black", "white", "red", "blue")
         text = "注意细小的变化。" * 25 + "后来伸手。"
-        self.db.execute("UPDATE notes SET body=?", (lib.pack({"raw": text, "cuts": [1.]}),))
+        self.db.execute("UPDATE notes SET body=?", (lib.pack({"raw": text, "cuts": [1.], "changes": [2.]}),))
         s = reader.Scope("甲", 1)
         row = reader.query(self.db, s, notes=True)["items"][0]
         self.assertEqual(row["text"], text)
         self.assertEqual(row["cuts"], [1])
+        self.assertEqual(row["changes"], [2])
         self.assertNotIn("evidence", row)
         self.assertNotIn("frames", row)
         self.assertNotIn("后来", reader.query(self.db, s)["items"][0]["text"])

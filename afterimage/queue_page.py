@@ -21,7 +21,7 @@ class QueuePage(QWidget):
         self.rows = []
         self.report = {}
         self.count = label("0%", "number")
-        self.summary = label("", "h2")
+        self.summary = label("", "h2", True)
         self.activity = label("", "muted", True)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)

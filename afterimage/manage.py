@@ -64,7 +64,7 @@ class RemoveDialog(QDialog):
         self.episodes.setMaximumHeight(66)
         self.summary = label("", wrap=True)
         self.summary.setMinimumHeight(44)
-        self.details = label("删除画面、声音、字幕记录及历史版本、复核、对应任务和独占关键帧。\n"
+        self.details = label("删除画面、声音、字幕记录、历史版本、复核、用户补充与角色标记、对应任务和独占关键帧。\n"
                              "保留原片、外挂字幕、其他条目共用的图片和外部 Agent 笔记。", "muted", True)
         self.copy = QRadioButton("先另存备份")
         self.permanent = QRadioButton("不留备份，永久删除")

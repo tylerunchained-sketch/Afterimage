@@ -8,10 +8,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
-from PySide6.QtWidgets import (QDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
+from PySide6.QtWidgets import (QDialog, QInputDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
                                QVBoxLayout, QWidget)
 
-from . import library as lib, manage, reader, storage
+from . import annotations as user, attention, library as lib, manage, reader, recheck, storage
+from .characters import Characters, tagged
 from .ui import background, box, button, cell, combo, error, label, panel, table
 
 
@@ -22,6 +23,8 @@ class LibraryPage(QWidget):
         self.db = window.db
         self.scope = self.selected = self.version = None
         self.entries = []
+        self.suggestions = []
+        self.checking = False
         self.frames = []
         self.index = self.offset = 0
         self.next = None
@@ -51,7 +54,7 @@ class LibraryPage(QWidget):
         self.layer = combo([("全部来源", None), ("画面", "visual"), ("声音", "audio"), ("字幕", "subtitles")])
         self.filter = QLineEdit()
         self.filter.setClearButtonEnabled(True)
-        self.filter.setPlaceholderText("输入原文、动作或物件，也可直接浏览")
+        self.filter.setPlaceholderText("原文、动作或角色名")
         self.filter.returnPressed.connect(self.search)
         self.low = QLineEdit()
         self.high = QLineEdit()
@@ -65,17 +68,30 @@ class LibraryPage(QWidget):
         self.back = button("上一页", lambda: self.load(max(0, self.offset - 40)), "link")
         self.forward = button("下一页", lambda: self.load(self.next), "link")
         self.note = label("请先设置本次观看范围。", "muted", True)
+        self.note.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.checks = button("", self.open_checks, "suggestion")
+        self.cast = button("角色参考", self.gallery, "link")
+        self.mark = button("标角色", lambda: self.gallery(self.frames[self.index]), "link")
+        self.mark.setToolTip("在这一帧点选人物或动物并填写名字，其他画面不会自动套用")
+        self.checked = button("已看过", lambda: self.feedback("seen"), "primary")
+        self.unclear = button("看不清", lambda: self.feedback("unclear"))
+        self.correct = button("补充或纠错…", lambda: self.feedback("correction"), "link")
+        self.decisions = QWidget()
+        self.decisions.setLayout(box(self.checked, self.unclear, self.correct, gap=4))
         self.heading = label("选择一条记录", "h2")
         self.source = label("", "small", True)
+        self.heading.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.source.setMaximumHeight(34)
         self.raw = QPlainTextEdit()
         self.raw.setReadOnly(True)
         self.raw.setPlaceholderText("选择记录后，可对照独立的画面、声音和字幕。")
         self.raw.setMinimumHeight(84)
         self.preview = label()
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumHeight(110)
+        self.preview.setMinimumHeight(72)
         self.preview.setMaximumHeight(212)
-        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        self.preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.preview.resizeEvent = lambda _: self.show_frame(self.index)
         self.preview.setStyleSheet("background:#16222d;border-radius:6px;color:#b9c9d1;")
         self.preview.mousePressEvent = lambda _: self.enlarge()
         self.preview.setCursor(Qt.PointingHandCursor)
@@ -94,15 +110,17 @@ class LibraryPage(QWidget):
         self.context = button("看前后", self.around, "link")
         scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
                               button("确认范围", self.confirm, "primary"), None, self.folder, self.remove, gap=8),
-                          box(self.note, self.retry), margin=15, gap=7)
+                          box(self.note, self.retry, self.cast, self.checks, gap=4), margin=14, gap=6)
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
                       button("查找", self.search), button("概览", lambda: self.search(True)))
-        left = panel(self.results, box(self.page, None, self.back, self.forward), margin=10, gap=4)
-        right = panel(box(self.heading, None, self.original, self.context, self.revisions, gap=2),
+        left = panel(self.results, self.decisions, box(self.page, None, self.back, self.forward), margin=10, gap=4)
+        right = panel(box(self.heading, self.original, self.context, self.revisions, gap=2),
                       self.source, self.raw, self.preview,
-                      box(self.prev_image, None, self.frametime, None, self.next_image, gap=5),
+                      box(self.prev_image, None, self.frametime, None, self.next_image, self.mark, gap=3),
                       box(self.begin, label("至"), self.end),
-                      box(self.hd, self.audio, self.review, gap=6), margin=14, gap=8)
+                      box(self.hd, self.audio, self.review, gap=6), margin=12, gap=6)
+        right.layout().setStretch(2, 3)
+        right.layout().setStretch(3, 4)
         right.setMinimumWidth(338)
         split = QSplitter()
         split.addWidget(left)
@@ -140,6 +158,8 @@ class LibraryPage(QWidget):
             self.removal = change
             if self.scope:
                 self.confirm()
+        elif self.scope and not self.checking:
+            self.refresh_checks()
 
     def refresh_pending(self):
         pending = storage.pending(self.db)
@@ -206,6 +226,12 @@ class LibraryPage(QWidget):
     def clear_scope(self):
         self.stop_audio()
         self.scope = self.anchor = self.version = None
+        self.suggestions = []
+        self.checking = False
+        self.decisions.hide()
+        self.cast.hide()
+        self.checks.hide()
+        self.results.setHorizontalHeaderLabels(["集", "起点", "来源", "观察与原文"])
         self.selected_episodes = []
         self.note.setText("看完第 2 集填 2，看到第 3 集 12 分 30 秒填 3@12:30。电影按第 1 集填写，全部看完填 end。")
         self.episode.clear()
@@ -230,14 +256,15 @@ class LibraryPage(QWidget):
             if len(items) > 1:
                 self.episode.addItem("多集对照…", -1)
             self.episode.setToolTip("原片离线时仍可查阅已保存的图文。")
-            self.note.setText(f"当前可查 {len(items)} 项。跨过观看进度的记录将整条隐藏。")
+            self.cast.show()
+            self.note.setText(f"可查 {len(items)} 项  ·  跨过观看进度的记录已隐藏")
+            self.refresh_checks()
             self.search()
         except Exception as exc:
             error(self, exc)
 
     def episode_changed(self):
         if self.episode.currentData() == -1:
-            from PySide6.QtWidgets import QInputDialog
             text, ok = QInputDialog.getText(self, "多集对照", "用逗号分隔集数，例如 1, 3, 5",
                                             text=", ".join(map(str, self.selected_episodes)))
             if not ok:
@@ -253,9 +280,66 @@ class LibraryPage(QWidget):
                 return error(self, "请填写本次观看范围内的集数")
             self.selected_episodes = list(dict.fromkeys(numbers))
             self.episode.setItemText(self.episode.currentIndex(), "第 " + "、".join(map(str, self.selected_episodes)) + " 集…")
+        self.refresh_checks()
         self.search()
 
+    def refresh_checks(self):
+        if not self.scope:
+            return
+        mid = self.episode.currentData()
+        ids = {mid} if mid is not None else None
+        if mid == -1:
+            ids = {r["id"] for r in reader.coverage(self.db, self.scope) if r["episode"] in self.selected_episodes}
+        self.suggestions = attention.suggestions(self.db, self.scope, ids=ids)
+        episodes = {r["episode"] for r in self.suggestions}
+        count = f"{len(episodes)} 集" if len(episodes) > 1 else f"{len(self.suggestions)} 处"
+        self.checks.setVisible(bool(self.suggestions) or self.checking)
+        self.checks.setText("返回时间线" if self.checking else f"可核对  {count}  ›")
+        self.checks.setToolTip("模型仍有疑问的片段。可跳过，不影响自动处理。")
+
+    def open_checks(self):
+        if self.checking:
+            self.search()
+        elif self.scope:
+            self.checking = True
+            self.anchor = self.version = None
+            self.refresh_checks()
+            self.load(0)
+
+    def feedback(self, state):
+        if not self.selected:
+            return
+        comment = ""
+        if state == "correction":
+            comment, ok = QInputDialog.getMultiLineText(
+                self, "补充或纠错", "写下你能确认的内容。单独保存，在本次观看范围及之后可见。")
+            if not ok:
+                return
+        try:
+            index = self.results.currentRow()
+            user.check(self.db, self.scope, self.selected["ref"], state, comment)
+            self.refresh_checks()
+            if self.checking and not self.suggestions:
+                self.search()
+                self.note.setText("本次范围内的核对已看完。仍可从时间线补充或纠错。")
+            else:
+                offset = min(self.offset, (len(self.suggestions)-1)//40*40) if self.checking else self.offset
+                self.load(offset)
+                if self.entries:
+                    self.results.setCurrentCell(min(index, len(self.entries)-1), 0)
+        except ValueError as exc:
+            error(self, exc)
+
+    def gallery(self, frame=None):
+        if Characters(self, frame).exec() and self.selected:
+            index = self.index
+            self.choose(self.results.currentRow())
+            self.show_frame(index)
+
     def search(self, overview=False):
+        if self.checking:
+            self.checking = False
+            self.refresh_checks()
         self.overview, self.anchor, self.version = overview, None, None
         self.load(0)
 
@@ -265,7 +349,10 @@ class LibraryPage(QWidget):
             self.note.setText("请先填写并确认本次观看范围。")
             return
         try:
-            if self.anchor:
+            if self.checking:
+                data = {"items": self.suggestions[offset:offset + 40], "sampled": False,
+                        "next_offset": offset + 40 if len(self.suggestions) > offset + 40 else None}
+            elif self.anchor:
                 data = reader.context(self.db, self.scope, self.anchor, 6., limit=40, offset=offset)
             else:
                 mid = self.episode.currentData()
@@ -279,22 +366,30 @@ class LibraryPage(QWidget):
             error(self, exc)
             return
         self.entries = data["items"]
+        self.decisions.setVisible(self.checking and bool(self.entries))
         self.offset, self.next = offset, data["next_offset"]
         self.back.setEnabled(offset > 0)
         self.forward.setEnabled(self.next is not None)
         message = "前后 6 秒" if self.anchor else "历史版本" if self.version else "时间概览" if data["sampled"] else "时间线"
         self.page.setText(f"{message}  ·  {offset + 1}–{offset + len(self.entries)}" if self.entries else "范围内尚无匹配记录")
         view = self.results
+        if self.checking:
+            self.page.setText(f"可跳过  ·  余 {len(self.suggestions)} 处")
+        view.setHorizontalHeaderLabels(["集", "起点", "疑点", "可核对的内容"] if self.checking
+                                       else ["集", "起点", "来源", "观察与原文"])
         view.blockSignals(True)
         view.setRowCount(0)
         view.setRowCount(len(self.entries))
         for n, row in enumerate(self.entries):
             source = "听写" if row.get("source") == "asr" else lib.LABELS[row["layer"]]
-            text = row["text"].replace("\n", " ")
+            text = row["question" if self.checking else "text"].replace("\n", " ")
+            if row.get("characters"):
+                text = "、".join(dict.fromkeys(r["name"] for r in row["characters"])) + "  ·  " + text
             cell(view, n, 0, row["episode"])
             cell(view, n, 1, lib.stamp(row["start"]).split(".")[0])
-            cell(view, n, 2, source + ("复核" if row.get("review") else ""),
-                 color={"visual": "#157a66", "audio": "#614d99", "subtitles": "#42668f"}[row["layer"]])
+            topic = recheck.TOPICS[row["topic"]] if self.checking else source + ("复核" if row.get("review") else "")
+            cell(view, n, 2, topic, color="#925910" if self.checking else
+                 {"visual": "#157a66", "audio": "#614d99", "subtitles": "#42668f"}[row["layer"]])
             cell(view, n, 3, text, tip=text)
         view.blockSignals(False)
         if self.entries:
@@ -314,40 +409,56 @@ class LibraryPage(QWidget):
         for w in (self.source, self.raw, self.begin, self.end):
             w.clear()
         self.heading.setText("选择一条记录")
-        if valid:
-            row = self.entries[n]
-            result = reader.query(self.db, self.scope, ref=row["ref"])["items"]
-            if result:
-                record = self.selected = result[0]
-                kind = record["layer"]
-                name = "机器听写" if record.get("source") == "asr" else lib.LABELS[kind]
-                self.heading.setText(f"第 {row['episode']} 集 · {name}" + ("复核" if record.get("review") else ""))
-                evidence = record["evidence"]
-                self.raw.setPlainText(evidence.get("visible", evidence.get("raw", record["text"])))
-                self.original.setVisible(kind == "visual" and "raw" in evidence)
-                tags = [record["origin"].get("model", ""), record.get("style", ""), record.get("reason", ""),
-                        *record.get("flags", []), "跨查询边界" if row.get("overlaps_edge") else ""]
-                tooltip = record["ref"]
-                if kind == "visual":
-                    tags.append("模型观察，细节请对照取样帧")
-                if kind == "audio":
-                    tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
-                    changes = evidence.get("level_rises_relative", [])
-                    if changes:
-                        tags.append(f"{len(changes)} 处音量突升")
-                        tooltip += "\n音量突升位置\n" + "、".join(lib.stamp(row["start"] + t) for t in changes)
-                self.source.setText(" · ".join(filter(None, tags)) or "原文记录")
-                self.source.setToolTip(tooltip)
-                self.frames = record.get("frames", [])
-                if not self.frames:
-                    try:
-                        at, path = reader.frame(self.db, self.scope, row["id"], row["start"])
-                        self.frames.append({"at": at, "path": str(path), "near": True})
-                    except ValueError:
-                        pass
-                self.begin.setText(lib.stamp(max(0., row["start"])))
-                self.end.setText(lib.stamp(row["end"]))
-        self.show_frame(0)
+        if not valid:
+            self.show_frame(0)
+            return
+        row = self.entries[n]
+        result = reader.query(self.db, self.scope, ref=row["ref"])["items"]
+        if not result:
+            return self.choose(-1)
+        record = self.selected = result[0]
+        kind = record["layer"]
+        name = "机器听写" if record.get("source") == "asr" else lib.LABELS[kind]
+        self.heading.setText(f"第 {row['episode']} 集 · {name}")
+        evidence = record["evidence"]
+        text = evidence.get("visible", evidence.get("raw", record["text"]))
+        if "question" in row:
+            text = f'待核对  ·  {row["question"]}\n观察  ·  {text}'
+        if mark := record.get("user_check"):
+            text = user.STATES[mark["state"]] + "  " + mark.get("comment", "") + "\n\n" + text
+        if roles := record.get("characters"):
+            labels = "、".join(f'{r["name"]}（{lib.stamp(r["at"])}）' for r in roles)
+            text = "用户标记  ·  " + labels + "\n\n" + text
+        self.raw.setPlainText(text)
+        self.original.setVisible(kind == "visual" and "raw" in evidence)
+        tags = [record["origin"].get("model", ""), record.get("style", ""), record.get("reason", ""),
+                *record.get("flags", []), "跨查询边界" if row.get("overlaps_edge") else ""]
+        tooltip = record["ref"]
+        if kind == "visual":
+            tags.append("模型观察，细节请对照取样帧")
+        if kind == "audio":
+            tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
+            changes = evidence.get("level_rises_relative", [])
+            if changes:
+                tags.append(f"{len(changes)} 处音量突升")
+                tooltip += "\n音量突升位置\n" + "、".join(lib.stamp(row["start"] + t) for t in changes)
+        self.source.setText(" · ".join(filter(None, tags)) or "原文记录")
+        if self.checking:
+            self.source.setText("两次观察都有同类疑点  ·  可跳过" if row.get("review")
+                                else "模型留有疑点  ·  不影响自动处理")
+        self.source.setToolTip(self.source.text() + "\n" + tooltip)
+        self.frames = record.get("frames", [])
+        if not self.frames:
+            try:
+                at, path = reader.frame(self.db, self.scope, row["id"], row["start"])
+                self.frames.append({"at": at, "path": str(path), "near": True})
+            except ValueError:
+                pass
+        self.begin.setText(lib.stamp(max(0., row["start"])))
+        self.end.setText(lib.stamp(row["end"]))
+        term = self.filter.text().strip().casefold()
+        matches = {c["at"] for c in record.get("characters", ()) if term and term in c["name"].casefold()}
+        self.show_frame(next((i for i, f in enumerate(self.frames) if f["at"] in matches), 0))
 
     def show_original(self):
         dlg = QDialog(self)
@@ -366,18 +477,22 @@ class LibraryPage(QWidget):
         self.next_image.setEnabled(self.index + 1 < len(self.frames))
         self.preview.setText("暂无可见关键帧")
         self.frametime.clear()
+        self.preview.setToolTip("")
+        self.mark.setVisible(bool(self.frames and not self.frames[self.index].get("near")))
         if self.frames:
             frame = self.frames[self.index]
             pix = QPixmap(frame["path"])
             if not pix.isNull():
-                self.preview.setPixmap(pix.scaled(self.preview.width(), max(110, self.preview.height()),
-                                                  Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                pix = pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                names = []
+                for role in self.selected.get("characters", ()):
+                    if role["at"] == frame["at"]:
+                        pix = tagged(pix, (role["x"], role["y"]))
+                        names.append(role["name"])
+                self.preview.setToolTip("、".join(names))
+                self.preview.setPixmap(pix)
             title = "邻近帧" if frame.get("near") else f"{self.index+1} / {len(self.frames)}"
             self.frametime.setText(f'{title}    {lib.stamp(frame["at"])}')
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.show_frame(self.index)
 
     def enlarge(self, image=None, caption=None):
         if image is None:
@@ -446,6 +561,9 @@ class LibraryPage(QWidget):
         background(self, decode, play)
 
     def around(self):
+        if self.checking:
+            self.checking = False
+            self.refresh_checks()
         self.anchor = self.selected["ref"]
         self.load(0)
 
@@ -466,7 +584,9 @@ class LibraryPage(QWidget):
             action.setData(row["version"])
         chosen = menu.exec(self.revisions.mapToGlobal(self.revisions.rect().bottomLeft()))
         if chosen:
+            self.checking = False
             self.episode.setCurrentIndex(self.episode.findData(self.selected["id"]))
+            self.refresh_checks()
             self.layer.setCurrentIndex(0)
             self.filter.clear()
             self.low.setText(lib.stamp(self.selected["start"]) if chosen == jump else "")
@@ -476,9 +596,16 @@ class LibraryPage(QWidget):
 
     def review_menu(self):
         menu = QMenu(self)
+        correction = menu.addAction("补充或纠错…")
+        reopen = menu.addAction("撤回本条核对结果") if self.selected.get("user_check") else None
+        menu.addSeparator()
         for title, layer in (("加密画面取样", "visual"), ("重新听音", "audio")):
             menu.addAction(title).setData(layer)
         action = menu.exec(self.review.mapToGlobal(self.review.rect().bottomLeft()))
+        if action == correction:
+            return self.feedback("correction")
+        if action and action == reopen:
+            return self.feedback("open")
         if action:
             try:
                 reader.review(self.db, self.scope, self.selected["id"], action.data(),

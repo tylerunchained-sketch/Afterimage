@@ -20,8 +20,8 @@ _SHOT = re.compile(rf"镜头\s*({_NUM})|第\s*({_NUM})\s*个?镜头")
 _IMG = re.compile(rf"第?\s*({_NUM})\s*(?:张图|幅图|张图片|帧)|图\s*({_NUM})|第\s*({_NUM})\s*图")
 _TIME = re.compile(r"(?<![\d:])(\d+(?:\.\d+)?)\s*(?:秒|s\b)")
 _RANGE = re.compile(rf"{_NUM}(?:\.\d+)?\s*(?:秒|s|图|张|帧)?\s*(?:[-~—–至到]|、(?=\s*{_NUM}))\s*(?:第|图|镜头)?\s*{_NUM}")
-TOPICS = {"text": "画面文字", "action": "动作细节", "face": "表情与视线",
-          "detail": "物件细节", "incomplete": "记录不完整", "audio": "原声疑点"}
+TOPICS = {"text": "画面文字", "action": "动作细节", "face": "表情视线",
+          "detail": "物件细节", "incomplete": "记录中断", "audio": "原声疑点"}
 
 
 def questions(raw):

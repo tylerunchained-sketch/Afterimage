@@ -69,6 +69,22 @@ def detailed_still(chosen, cuts):
     return len(still) >= 3 and all(s.delta < 1 for s in still[1:])
 
 
+def local_changes(chosen, cuts):
+    """Times of local contrast changes, never claims about the subject or what it did."""
+    hits = []
+    previous = None
+    for sample in chosen:
+        small = sample.frame.reformat(width=80, height=46, format="gray").to_ndarray().astype(np.int16)
+        if previous is not None and not any(previous[0] < t <= sample.time for t in cuts):
+            diff = np.abs(small - previous[1])
+            # An 8 x 4 grid distinguishes local activity from broad camera movement.
+            peak = diff[1:-1].reshape(4, 11, 8, 10).mean(axis=(1, 3)).max()
+            if peak >= max(32., 4 * diff.mean()):
+                hits.append(sample.time)
+        previous = sample.time, small
+    return hits
+
+
 def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None):
     """Inspect every frame at low resolution. Bound retained candidates by motion and window length."""
     width, count, span = cfg["width"], cfg["frames"], cfg["window"]
@@ -108,8 +124,14 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
             if buf and ((cut and (cfg.get("per_shot") or cuts + 1 >= count or age >= target * .60)) or
                         (not cfg.get("focused") and ((pause or age >= target) and stop - t > .85
                                                       or age >= span * 1.42))):
-                yield start, t, *choose(buf, count)
+                # Drop all unused decoded frames before waiting for model inference.
+                picked = choose(buf, count)
+                buf.clear()
+                yield start, t, *picked
+                del picked
                 buf, cuts, motion, start = [], 0, 0., t
+                if cfg.get("focused"):
+                    delta = 0.  # Same scoring as a fresh seek to the start of the selected shot.
             if buf and not cut and t - buf[-1].time < stride and delta < 6:
                 continue
             if buf:
@@ -125,7 +147,9 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
             raise ValueError("所选时间内未读到带时间的画面")
         if stop - last > max(2., span * .6):
             raise ValueError(f"视频在 {last:.2f}s 提前结束，请检查音画时长")
-        yield start, stop, *choose(buf, count)
+        picked = choose(buf, count)
+        buf.clear()
+        yield start, stop, *picked
 
 
 def original_frame(path, info, at):

@@ -52,6 +52,10 @@ class Window(QMainWindow):
             self.tabs.append(tab)
             nav.addWidget(tab)
         nav.addStretch()
+        self.hint = button("查看核对建议  ›", self.open_checks, "hint")
+        self.hint.setToolTip("处理会自动完成。选择本次观看范围后，可查看仍有疑问的片段。")
+        nav.addWidget(self.hint)
+        self.last_completed = None
         nav.addWidget(button("   接入 Agent", self.agent_guide))
         self.state = label("本地处理", "small")
         self.state.setContentsMargins(12, 7, 0, 7)
@@ -111,6 +115,7 @@ class Window(QMainWindow):
         self.reload.setVisible(index == 1)
         self.add.setVisible(index == 0 and bool(self.queue.rows))
         self.folder.setVisible(index == 0 and bool(self.queue.rows))
+        self.update_hint()
         if index == 1:
             self.library.refresh()
         else:
@@ -119,7 +124,31 @@ class Window(QMainWindow):
     def refresh_page(self):
         self.library.refresh()
         if self.library.scope:
+            self.library.refresh_checks()
             self.library.load(self.library.offset)
+
+    def open_checks(self):
+        self.switch(1)
+        page = self.library
+        if not page.scope:
+            page.through.setFocus()
+            page.note.setText("确认本次看到哪里，即可查看范围内的核对建议。可以跳过，不影响处理。")
+        elif page.suggestions and not page.checking:
+            page.open_checks()
+
+    def update_hint(self):
+        page = self.library
+        if self.stack.currentIndex() == 1:
+            self.hint.hide()
+        elif page.scope:
+            self.hint.setVisible(bool(page.suggestions))
+            episodes = {x["episode"] for x in page.suggestions}
+            qty = f"{len(episodes)} 集" if len(episodes) > 1 else f"{len(page.suggestions)} 处"
+            self.hint.setText(f"可核对  {qty}  ›")
+        else:
+            self.hint.setText("查看核对建议  ›")
+            self.hint.setVisible(any(j["review"] and j["state"] in ("done", "noted")
+                                     for row in self.queue.rows for j in row["jobs"]))
 
     def refresh(self):
         if self.leaving:
@@ -134,6 +163,13 @@ class Window(QMainWindow):
                 self.library.refresh_pending()
         self.queue.refresh()
         report = self.queue.report
+        completed = tuple((j["job"], j["version"]) for r in self.queue.rows for j in r["jobs"]
+                          if j["state"] in ("done", "noted"))
+        if completed != self.last_completed:
+            self.last_completed = completed
+            if self.library.scope and not self.library.checking:
+                self.library.refresh_checks()
+            self.update_hint()
         status = "后台处理中" if report["worker"] else "后台已停止"
         if report["intent"] == "pause":
             status = "已暂停"

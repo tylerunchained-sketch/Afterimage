@@ -1,0 +1,129 @@
+"""User judgements belong to a specific saved record, never to a model response."""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+
+from . import library as lib
+
+STATES = {"seen": "已看过", "unclear": "仍看不清", "correction": "用户补充", "open": "重新提醒"}
+
+
+def _allowed(scope, mark):
+    ep, at = mark["requires"]
+    return ep < scope.episode or ep == scope.episode and (
+        scope.at is None or at is not None and at <= scope.at)
+
+
+def visible(db, scope, mid=None):
+    """Filter before search, totals and name suggestions. No saved viewing cursor is consulted."""
+    rows = db.execute("""SELECT ep,json_extract(info,'$.annotations') FROM media
+        WHERE title=? AND ep<=? AND (? IS NULL OR id=?) AND json_type(info,'$.annotations')='object'""",
+                      (scope.title, scope.episode, mid, mid))
+    result = {}
+    for ep, payload in rows:
+        for ref, entry in json.loads(payload).items():
+            if scope.at is not None and ep == scope.episode and entry["end"] > scope.at:
+                continue
+            check = next((x for x in reversed(entry.get("checks", [])) if _allowed(scope, x)), None)
+            roles = [x for x in entry.get("characters", []) if _allowed(scope, x) and not x.get("withdrawn")]
+            info = {}
+            if check and check["state"] != "open":
+                info["user_check"] = check
+            if roles:
+                info["characters"] = roles
+            if info:
+                result[ref] = info
+    return result
+
+
+def matches(marks, search):
+    for ref, data in marks.items():
+        names = [r["name"] for r in data.get("characters", ())]
+        names.append(data.get("user_check", {}).get("comment", ""))
+        if any(search.casefold() in text.casefold() for text in names):
+            yield ref
+
+
+def _append(db, scope, ref, update):
+    from .reader import UNAVAILABLE, _ref
+    version, n = _ref(ref)
+    with lib.transaction(db):
+        row = db.execute("""SELECT m.id,m.title,m.ep,m.info,r.layer,n.end FROM runs r
+            JOIN media m ON m.id=r.media JOIN notes n USING(version) WHERE r.version=? AND n.n=?""",
+                         (version, n)).fetchone()
+        if not row or row["end"] > scope.limit(row):
+            raise ValueError(UNAVAILABLE)
+        info = json.loads(row["info"])
+        entry = info.setdefault("annotations", {}).setdefault(f"{version}/{n}", {"end": row["end"]})
+        result = update(entry, row["layer"], version, n)
+        db.execute("UPDATE media SET info=? WHERE id=?", (lib.pack(info), row["id"]))
+        return result
+
+
+def check(db, scope, ref, state, comment=""):
+    comment = comment.strip()
+    if state not in STATES or (state == "correction") != bool(comment):
+        raise ValueError("补充时请写明看到或听到的内容。其他选项不需要文字。")
+
+    def save(entry, *_):
+        reviews = entry.setdefault("checks", [])
+        mark = {"state": state, "requires": [scope.episode, scope.at]}
+        if comment:
+            mark["comment"] = comment
+        if not reviews or reviews[-1] != mark:
+            reviews.append(mark)
+        return mark
+    return _append(db, scope, ref, save)
+
+
+def mark(db, scope, ref, name, at, x, y):
+    """An explicit user label for this image and point only. Never transfer it to another frame."""
+    name = name.strip()
+    if not name or not (0 <= x <= 1 and 0 <= y <= 1):
+        raise ValueError("请填写角色名称，并在图片内指明位置")
+
+    def save(entry, layer, version, n):
+        if layer != "visual" or not db.execute(
+                "SELECT 1 FROM frames WHERE version=? AND n=? AND at=?", (version, n, at)).fetchone():
+            raise ValueError("只能标记这条画面观察所用的关键帧")
+        roles = entry.setdefault("characters", [])
+        role = {"name": name, "at": at, "x": x, "y": y, "requires": [scope.episode, scope.at]}
+        for existing in roles:
+            if not existing.get("withdrawn") and all(existing[k] == v for k, v in role.items()):
+                return existing
+        role["key"] = lib.key(ref, role, len(roles))
+        roles.append(role)
+        return role
+    return _append(db, scope, ref, save)
+
+
+def withdraw(db, scope, ref, key):
+    def undo(entry, *_):
+        for role in entry.get("characters", []):
+            if role["key"] == key and _allowed(scope, role) and not role.get("withdrawn"):
+                role["withdrawn"] = True
+                return {"withdrawn": key}
+        raise ValueError("当前范围内找不到这条标记")
+    return _append(db, scope, ref, undo)
+
+
+def gallery(db, scope, name=None):
+    """Keep every confirmed angle, including stills from an older analysis of the same source."""
+    from .reader import _ref
+    root = lib.home_of(db)
+    out = defaultdict(list)
+    for ref, data in visible(db, scope).items():
+        for role in data.get("characters", ()):
+            if name and name != role["name"]:
+                continue
+            row = db.execute("""SELECT f.file,m.id,m.ep FROM frames f JOIN runs r USING(version)
+                JOIN media m ON m.id=r.media JOIN notes n USING(version,n)
+                WHERE f.version=? AND f.n=? AND f.at=? AND m.title=? AND m.ep<=?
+                AND (m.ep<? OR ? IS NULL OR n.end<=?)""",
+                             (*_ref(ref), role["at"], scope.title, scope.episode,
+                              scope.episode, scope.at, scope.at)).fetchone()
+            if row:
+                out[role["name"]].append({**role, "ref": ref, "id": row["id"], "episode": row["ep"],
+                                          "path": str(root / row["file"])})
+    return {k: sorted(v, key=lambda x: (x["episode"], x["at"])) for k, v in sorted(out.items())}

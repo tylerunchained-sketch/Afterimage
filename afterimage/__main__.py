@@ -9,9 +9,9 @@ from pathlib import Path
 import shutil
 import sys
 
-from . import __version__, library as lib, media, models, reader, worker
+from . import __version__, annotations as user, attention, library as lib, media, models, reader, worker
 
-READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "frame", "listen")
+READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "frame", "listen", "checks", "cast")
 CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
 
 
@@ -87,6 +87,21 @@ def parser():
     p = cmd("compare", "按镜头取首、中、末关键帧，或只取指定时刻前后的图", scope=True)
     p.add_argument("ref")
     p.add_argument("--at", type=lib.seconds, help="原片时间")
+    p = cmd("checks", "可选的核对片段，不会暂停队列", scope=True)
+    p.add_argument("--id", type=int, nargs="+")
+    p = cmd("check", "记录用户看过、仍不清楚、补充或重新提醒", scope=True)
+    p.add_argument("ref")
+    p.add_argument("state", choices=user.STATES)
+    p.add_argument("--comment", default="", help="用户明确给出的补充或纠错")
+    cmd("cast", "本次范围内用户已标明的角色参考图", scope=True).add_argument("--name")
+    p = cmd("mark", "只记录用户已确认的本帧角色，可为人物或动物", scope=True)
+    p.add_argument("ref")
+    p.add_argument("--at", type=lib.seconds, required=True, help="取 get 返回的关键帧时间")
+    p.add_argument("--name", required=True)
+    p.add_argument("--point", nargs=2, type=float, required=True, metavar=("X", "Y"), help="左上到右下，坐标从 0 到 1")
+    p = cmd("unmark", "撤回指定的角色标记，不改原图和观察", scope=True)
+    p.add_argument("ref")
+    p.add_argument("key", help="cast 返回的标记编号")
     for name, help in (("query", "按时间浏览或搜索多集证据"), ("context", "读取指定记录周围的三路证据")):
         p = cmd(name, help, scope=True)
         if name == "query":
@@ -174,6 +189,16 @@ def read(db, a):
         return reader.query(db, scope, ref=a.ref)
     if c == "compare":
         return reader.compare(db, scope, a.ref, a.at)
+    if c == "checks":
+        return attention.suggestions(db, scope, ids=a.id)
+    if c == "check":
+        return user.check(db, scope, a.ref, a.state, a.comment)
+    if c == "cast":
+        return user.gallery(db, scope, a.name)
+    if c == "mark":
+        return user.mark(db, scope, a.ref, a.name, a.at, *a.point)
+    if c == "unmark":
+        return user.withdraw(db, scope, a.ref, a.key)
     if c in ("query", "context"):
         opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail, notes=a.notes,
                     reviews={"first": False, "only": True}.get(a.reviews, a.reviews))
@@ -234,7 +259,7 @@ def execute(a):
             if a.confirm is None:
                 return storage.preview(db, a.title, a.id)
             return storage.remove(db, a.title, a.id, a.confirm, backup=a.backup, no_backup=a.no_backup)
-        if c in READ or c == "review":
+        if c in READ or c in ("review", "check", "mark", "unmark"):
             return read(db, a)
         if c == "add":
             return ingest(a, db)
