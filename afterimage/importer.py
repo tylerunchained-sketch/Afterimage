@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFormLayout, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QLineEdit,
                                QListWidget, QListWidgetItem, QSpinBox, QVBoxLayout)
 
 from . import library as lib, media
@@ -28,6 +28,64 @@ def scan(paths):
 def editable(db, mid):
     row = lib.medium(db, mid)
     return {**row, "info": json.loads(row["info"]), "subs": json.loads(row["subs"])}
+
+
+def pick_subtitles(parent, video):
+    return QFileDialog.getOpenFileNames(parent, "补选字幕", str(Path(video).parent),
+                                        "文本字幕 (*.srt *.ass *.ssa *.vtt)")[0]
+
+
+class SubtitleChoice(QDialog):
+    """Resolve a waiting episode without making an implicit ASR choice."""
+    def __init__(self, parent, rows, start):
+        super().__init__(parent)
+        self.setWindowTitle("选择字幕处理方式")
+        self.setMinimumWidth(485)
+        self.rows = rows
+        self.choice = None
+        self.episode = combo([(f'{r["title"]} · 第 {r["ep"]} 集 · #{r["id"]}', r["id"]) for r in rows])
+        self.episode.setMaximumWidth(600)
+        self.all = QCheckBox(f"将无字幕或听写的选择用于全部 {len(rows)} 个待选项")
+        self.all.setVisible(len(rows) > 1)
+        self.missing = button("不使用字幕，继续分析", lambda: self.pick(lib.SKIP))
+        self.asr = button("从原声听写", lambda: self.pick(lib.ASR))
+        self.select = button("补选字幕或选择已有轨道…", lambda: self.pick("edit"))
+        self.info = label("", "muted", True)
+        self.episode.currentIndexChanged.connect(self.update_options)
+        self.all.toggled.connect(self.update_options)
+        self.update_options()
+        heading = "先选字幕处理方式，再开始" if start else "这集正在等待你选字幕"
+        layout = QVBoxLayout(self)
+        layout.setSpacing(13)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.addWidget(label(heading, "h2"))
+        layout.addWidget(self.episode)
+        message = "之前选择了“暂不决定，等待补选”。"
+        if start:
+            message += "选择后会开始处理，取消则继续等待。"
+        else:
+            message += "选择后这集就能随队列处理。"
+        layout.addWidget(label(message, "muted", True))
+        layout.addWidget(self.missing)
+        layout.addWidget(label("标为缺失，不听写。保留画面和可用的声音，以后仍能补字幕。", "small", True))
+        layout.addWidget(self.asr)
+        layout.addWidget(self.info)
+        layout.addWidget(self.all)
+        layout.addWidget(self.select)
+        layout.addLayout(box(None, button("取消，继续等待", self.reject)))
+
+    def update_options(self):
+        targets = self.rows if self.all.isChecked() else [self.rows[self.episode.currentIndex()]]
+        audio = all(row["track"] is not None for row in targets)
+        self.asr.setEnabled(audio)
+        self.info.setText("用所选音轨生成听写，可能听错，会单独标明来源。" if audio else
+                          "所选影片中有无音轨的项目，无法听写。")
+        self.select.setEnabled(not self.all.isChecked())
+        self.episode.setEnabled(not self.all.isChecked())
+
+    def pick(self, choice):
+        self.choice = choice
+        self.accept()
 
 
 class ImportDialog(QDialog):
@@ -106,7 +164,7 @@ class ImportDialog(QDialog):
         self.policy_note.setText({
             "text": "勾选所需的内嵌或外挂文本字幕，也可将字幕文件拖入这里。",
             "asr": "将根据原声生成单独的听写记录。可能听错，不会冒充原文字幕。",
-            "wait": "这部影片会等待选择。可补选字幕、标记缺失继续，或明确选择原声听写。",
+            "wait": "暂不处理这一集。点“开始处理”时可再选。想直接分析画面和声音，请选“标记缺失，继续分析”。",
             "missing": "不生成听写。仍会分析可用的画面和声音，以后可以补字幕。"
         }.get(mode, ""))
 
@@ -164,9 +222,7 @@ class ImportDialog(QDialog):
         self.subs.addItem(item)
 
     def attach(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "补选字幕", str(Path(self.rows[self.current]["path"]).parent),
-                                                 "文本字幕 (*.srt *.ass *.ssa *.vtt)")
-        self.add_subs(files)
+        self.add_subs(pick_subtitles(self, self.rows[self.current]["path"]))
 
     def add_subs(self, files):
         for file in files:
@@ -191,7 +247,6 @@ class ImportDialog(QDialog):
         event.acceptProposedAction()
 
     def apply_batch(self):
-        from PySide6.QtWidgets import QCheckBox
         self.save_current()
         row = self.rows[self.current]
         dialog = QDialog(self)

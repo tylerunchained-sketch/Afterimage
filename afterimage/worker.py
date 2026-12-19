@@ -27,6 +27,10 @@ def control(db, command):
 
 def start(db, *, foreground=False):
     home = lib.home_of(db)
+    snapshot = status(db)
+    if snapshot["blocked"] and not snapshot["ready"]:
+        return {**snapshot, "requested": "waiting",
+                "message": "待选字幕的影片暂未开始。可补选字幕、标记缺失继续，或明确启用原声听写。"}
     if not busy(home) and busy(home, "engine"):
         raise Busy("试跑正在使用模型，请等它结束后再启动队列")
     control(db, "run")
@@ -45,7 +49,7 @@ def start(db, *, foreground=False):
         except OSError:
             control(db, "stop")
             raise
-    return {"requested": "run"}
+    return {"requested": "run", "blocked": snapshot["blocked"]}
 
 
 def _check(db, item):
@@ -148,7 +152,7 @@ def status(db, *, archived=False):
         through = max(0., min(job["cursor"] - lo, span))
         if state == "failed":
             failures.append({"id": row["id"], "job": job["id"], "layer": layer, "error": job["error"]})
-        if state == "blocked":
+        if state == "blocked" and row["pos"] is not None:
             blocked.append(row["id"])
         if through and job["elapsed"] and kind != "subtitles":
             group = (kind, row["mode"], bool(job["parent"]))
@@ -183,7 +187,9 @@ def status(db, *, archived=False):
         if row["pos"] is not None:
             total += row_total
             complete += row_complete
-    return {"worker": active, "intent": intent, "interrupted": not active and any(
+    ready = [row["id"] for row in rows.values() if row["pos"] is not None and row["id"] not in blocked
+             and any(j["state"] in ("pending", "running") for j in row["jobs"])]
+    return {"worker": active, "intent": intent, "ready": ready, "interrupted": not active and any(
         j["state"] == "running" for row in rows.values() for j in row["jobs"]),
         "progress": round(complete / total, 4) if total else 0., "eta": None if unknown else round(estimate),
         "last_error": lib.get(db, "last_error"), "failures": failures, "blocked": blocked,

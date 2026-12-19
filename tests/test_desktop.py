@@ -104,3 +104,69 @@ class DesktopTests(FilmCase):
         worker.control(self.db, "quit")
         second.refresh()
         self.assertFalse(second.isVisible())
+
+    def test_start_waiting_and_cancel_then_choose(self):
+        mid = self.add(self.film(), ep=7, subs=[])
+        w = self.panel()
+        queue = w.queue
+        self.assertTrue(queue.start.isEnabled())
+        self.assertTrue(queue.waiting.isVisible())
+        self.assertIn("第 7 集", queue.waiting_text.text())
+        with patch.object(worker, "start") as start:
+            with patch.object(importer.SubtitleChoice, "exec", return_value=0):
+                QTest.mouseClick(queue.start, Qt.LeftButton)
+            start.assert_not_called()
+            self.assertEqual(lib.medium(self.db, mid)["subs"], "[]")
+            with patch.object(importer.SubtitleChoice, "exec", lambda d: d.missing.click() or d.result()):
+                QTest.mouseClick(queue.start, Qt.LeftButton)
+            start.assert_called_once()
+        self.assertFalse(queue.waiting.isVisible())
+        self.assertEqual(lib.medium(self.db, mid)["subs"], lib.pack(lib.SKIP))
+
+    def test_waiting_batch_and_subtitle_file(self):
+        one = self.add(self.film("one.mkv"), subs=[])
+        two = self.add(self.film("two.mkv", audio=False), ep=2, subs=[])
+        w = self.panel()
+        decision = importer.SubtitleChoice(w, w.queue.rows, True)
+        self.assertTrue(decision.asr.isEnabled())
+        decision.all.setChecked(True)
+        self.assertFalse(decision.asr.isEnabled())
+        decision.all.setChecked(False)
+        decision.episode.setCurrentIndex(1)
+        self.assertFalse(decision.asr.isEnabled())
+        extra = self.root / "临时.srt"
+        extra.write_text("1\n00:00:00,100 --> 00:00:02,000\n海边", "utf8")
+        with (patch.object(importer, "pick_subtitles", return_value=[str(extra)]),
+              patch.object(importer.SubtitleChoice, "exec", lambda d: d.select.click() or d.result()),
+              patch.object(worker, "start") as start):
+            QTest.mouseClick(w.queue.start, Qt.LeftButton)
+            start.assert_called_once()
+        self.assertEqual(lib.medium(self.db, one)["subs"], lib.pack([str(extra)]))
+        self.assertEqual(lib.medium(self.db, two)["subs"], "[]")
+        self.assertTrue(w.queue.waiting.isVisible())
+        with (patch.object(importer.SubtitleChoice, "exec") as popup, patch.object(worker, "start") as start):
+            QTest.mouseClick(w.queue.start, Qt.LeftButton)
+            start.assert_called_once()
+            popup.assert_not_called()
+        lib.rearrange(self.db, two, "archive")
+        w.queue.archive.setChecked(True)
+        self.assertFalse(w.queue.waiting.isVisible())
+
+    def test_waiting_does_not_override_agent_change(self):
+        one = self.add(self.film("one.mkv"), subs=[])
+        two = self.add(self.film("two.mkv"), ep=2, subs=[])
+        w = self.panel()
+        before = w.queue.rows
+        self.assertEqual(worker.start(self.db)["requested"], "waiting")
+        self.assertEqual(lib.get(self.db, "intent"), "")
+        lib.edit(self.db, two, subs=lib.SKIP)
+        with self.assertRaises(ValueError):
+            lib.choose_waiting_subtitles(self.db, before, lib.ASR)
+        self.assertEqual(lib.medium(self.db, one)["subs"], "[]")
+        self.assertEqual(lib.medium(self.db, two)["subs"], lib.pack(lib.SKIP))
+        w.refresh()
+        with (patch.object(importer.SubtitleChoice, "exec", lambda d: d.asr.click() or d.result()),
+              patch.object(worker, "start") as start):
+            QTest.mouseClick(w.queue.decide, Qt.LeftButton)
+            start.assert_not_called()
+        self.assertEqual(lib.medium(self.db, one)["subs"], lib.pack(lib.ASR))

@@ -265,6 +265,22 @@ def _restore_position(db, mid):
                   WHERE id=? AND pos IS NULL""", (mid,))
 
 
+def choose_waiting_subtitles(db, rows, choice):
+    """An open dialog must not overwrite a later choice made by another panel or agent."""
+    if not choice or not rows or len(rows) > 1 and choice not in (SKIP, ASR):
+        raise ValueError("请逐集补选字幕，或批量选择是否听写")
+    with transaction(db):
+        for expected in rows:
+            row = medium(db, expected["id"])
+            if (row["subs"] != "[]" or row["pos"] is None
+                    or any(row[k] != expected[k] for k in ("title", "ep", "track"))):
+                raise ValueError("队列或选轨已有变化，未应用这次选择。请重新核对。")
+            _validate(row["title"], row["ep"], row["mode"], row["track"], choice, json.loads(row["info"]))
+            row["subs"] = pack(list(dict.fromkeys(choice)))
+            db.execute("UPDATE media SET subs=? WHERE id=?", (row["subs"], row["id"]))
+            _reset(db, row, ["subtitles"], False)
+
+
 def reset(db, mid, layer=None, *, force=True):
     with transaction(db):
         _restore_position(db, mid)

@@ -3,7 +3,7 @@ from contextlib import closing
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QFileDialog, QMenu, QProgressBar,
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QMenu, QProgressBar,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from . import importer, library as lib, media, worker
@@ -38,6 +38,16 @@ class QueuePage(QWidget):
         self.archive = QCheckBox("显示已移出")
         self.archive.toggled.connect(self.refresh)
         self.notices = button("", self.show_errors, "link")
+        self.waiting_text = label("", wrap=True)
+        self.decide = button("选择字幕处理方式…", self.resolve_waiting)
+        self.waiting = QFrame()
+        self.waiting.setObjectName("waiting")
+        self.waiting.setStyleSheet("QFrame#waiting {background:#fff6e4; border:1px solid #f0cd8a; border-radius:9px;}"
+                                   "QFrame#waiting QLabel {color:#854e09;}")
+        warning = box(self.waiting_text, self.decide)
+        warning.setStretch(0, 1)
+        warning.setContentsMargins(15, 9, 12, 9)
+        self.waiting.setLayout(warning)
         self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "进度"],
                           [0, 65, 70, 90, 106, 106, 80], 50)
         self.view.itemSelectionChanged.connect(self.selected)
@@ -73,6 +83,7 @@ class QueuePage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(16)
         layout.addWidget(self.summary_box)
+        layout.addWidget(self.waiting)
         layout.addWidget(container, 1)
 
     def current(self):
@@ -115,15 +126,24 @@ class QueuePage(QWidget):
         paused = status["intent"] == "pause"
         queued = [row for row in rows if row["pos"] is not None]
         running = next(((row, j) for row in queued for j in row["jobs"] if j["state"] == "running"), None)
-        ready = any(j["state"] in ("running", "pending") for row in queued
-                    if row["id"] not in status["blocked"] for j in row["jobs"])
+        ready, blocked = status["ready"], status["blocked"]
+        self.waiting.setVisible(bool(blocked))
+        if blocked:
+            row = next(r for r in queued if r["id"] in blocked)
+            title = row["title"] if len(row["title"]) <= 24 else row["title"][:23] + "…"
+            name = f'《{title}》第 {row["ep"]} 集'
+            if len(blocked) > 1:
+                name += f"等 {len(blocked)} 项"
+            self.waiting_text.setText(f"{name}正在等待补选字幕。" + (
+                "其他影片可以先处理。" if ready else "点“开始处理”即可选择，不会自动听写。"))
         self.pages.setCurrentIndex(int(bool(rows)))
         self.summary_box.setVisible(bool(rows) or active or bool(status["last_error"]))
         self.title.setText(f"影片列表   {len(queued)}" if rows else "导入影片")
         self.window.add.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
         self.window.folder.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
-        self.start.setEnabled(ready and (not active or paused))
-        self.start.setText("继续处理" if paused or status["interrupted"] or status["intent"] == "release" else "开始处理")
+        self.start.setEnabled(bool(ready or blocked) and (not active or paused))
+        resume = paused or status["interrupted"] or status["intent"] == "release"
+        self.start.setText("继续处理" if ready and resume else "开始处理")
         self.release.setEnabled(active)
         self.pause.setEnabled(active and not paused)
         done = sum(all(j["state"] in ("done", "missing") for j in r["jobs"]) for r in queued)
@@ -146,8 +166,8 @@ class QueuePage(QWidget):
             eta = "队列剩余 " + format_time(status["eta"]) if status["eta"] is not None else (
                 "本层剩余 " + format_time(job["eta"]) if "eta" in job else "正在估算剩余时间")
             activity = f'{row["title"][:26]} · 第 {row["ep"]} 集 · {name}{"复核" if job["review"] else ""}   {eta}'
-        elif status["blocked"]:
-            activity = "有影片等待选择字幕处理方式，其余影片可以先处理。"
+        elif blocked:
+            activity = f"开始后先处理可用的 {len(ready)} 项。" if ready else "尚未开始，需先决定如何处理字幕。"
         elif status["failures"]:
             activity = "部分任务未完成，查看失败摘要后可以从断点重试。"
         elif total and done == total:
@@ -159,8 +179,6 @@ class QueuePage(QWidget):
         warnings = []
         if status["failures"]:
             warnings.append(f'{len(status["failures"])} 项失败')
-        if status["blocked"]:
-            warnings.append(f'{len(status["blocked"])} 项待选字幕')
         self.notices.setVisible(bool(warnings))
         self.notices.setText("  ·  ".join(warnings))
         view = self.view
@@ -179,7 +197,7 @@ class QueuePage(QWidget):
                 jobs = [j for j in row["jobs"] if j["layer"] == layer]
                 job = next((j for j in jobs if j["state"] in ("running", "failed", "pending")), jobs[0])
                 state = job["state"]
-                text = lib.LABELS[state]
+                text = "等字幕" if row["id"] in blocked and state == "pending" else lib.LABELS[state]
                 if job["review"]:
                     text = "复核" + ("中" if state == "running" else text)
                 elif job["kind"] == "asr":
@@ -196,10 +214,49 @@ class QueuePage(QWidget):
 
     def run(self):
         try:
+            self.refresh()
+            if self.report["blocked"] and not self.report["ready"]:
+                if not self.resolve_waiting(start=True):
+                    return
             worker.start(self.db)
             self.window.refresh()
         except Exception as exc:
             error(self, exc)
+
+    def resolve_waiting(self, start=False):
+        self.refresh()
+        waiting = [r for r in self.rows if r["id"] in self.report["blocked"]]
+        if not waiting:
+            return False
+        if self.current() in waiting:
+            waiting.insert(0, waiting.pop(waiting.index(self.current())))
+        self.view.setCurrentCell(self.rows.index(waiting[0]), 3)
+        dialog = importer.SubtitleChoice(self, waiting, start)
+        if not dialog.exec():
+            return False
+        row = waiting[dialog.episode.currentIndex()]
+        try:
+            self.refresh()
+            if row["id"] not in self.report["blocked"]:
+                return self.window.message("这项的字幕选择已经变化，请核对后再开始。")
+            pos = next(i for i, r in enumerate(self.rows) if r["id"] == row["id"])
+            self.view.setCurrentCell(pos, 3)
+            if dialog.choice == "edit":
+                entry = importer.editable(self.db, row["id"])
+                if entry["info"]["subtitles"]:
+                    self.edit()
+                else:
+                    files = importer.pick_subtitles(self, entry["path"])
+                    if not files:
+                        return False
+                    lib.choose_waiting_subtitles(self.db, [row], files)
+            else:
+                lib.choose_waiting_subtitles(self.db, waiting if dialog.all.isChecked() else [row], dialog.choice)
+            self.refresh()
+            return row["id"] not in self.report["blocked"] and bool(self.report["ready"])
+        except Exception as exc:
+            error(self, exc)
+            return False
 
     def command(self, action):
         worker.control(self.db, action)
