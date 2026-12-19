@@ -1,0 +1,4 @@
+interface:
+  display_name: "Afterimage 影视资料库"
+  short_description: "按本次观看进度查找和对照本地影视画面、声音与字幕证据"
+  default_prompt: "用 $afterimage 帮我回看前两集里反复出现的物件，我刚看完第二集。"

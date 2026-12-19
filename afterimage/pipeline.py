@@ -67,7 +67,7 @@ def doubts(kind, result):
     flags = []
     if result.get("finish") in ("length", "max_tokens"):
         flags.append("输出未完")
-    reason = re.search(r"需复核[：: ]*([^\n]*)", raw)
+    reason = re.search(r"需复核[：:*\s]*([^\n]*)", raw)
     if ((reason and not re.fullmatch(r"(?:没有|无疑点|无需|无|否|无须复核)[。.!！ ]*", reason[1]))
             or re.search(r"看不清|听不清|无法辨认", raw)):
         flags.append("辨识疑点")
@@ -82,7 +82,7 @@ def doubts(kind, result):
 def brief(text):
     # Keep the full raw response verbatim, including the parts omitted here.
     text = re.sub(r"\s+", " ", text).strip()
-    tags = re.search(r"标签[：:]\s*(.+?)(?:需复核|$)", text)
+    tags = re.search(r"标签[：:*\s]+(.+?)(?:需复核|$)", text)
     if len(text) <= 120:
         return text
     return text[:96] + "…" + (" · " + tags[1].strip()[:55] if tags else "")
@@ -165,7 +165,8 @@ def process(db, home, item, engine, check):
     review = bool(item["parent"])
     params = sampling.profile(item["mode"], kind, review)
     provenance = {"revision": REVISION, "kind": kind, **models.identify(spec), "mode": item["mode"],
-                  "sampling": params, "prompt": lib.key(models.PROMPTS[kind]), "review": review}
+                  "sampling": params, "prompt": lib.key(models.build_request(
+                      spec, kind, 0, 1, [] if kind == "visual" else b"", review)["messages"]), "review": review}
     boundaries = set()
     if kind == "visual":
         boundaries = _boundaries(db, item["id"])

@@ -1,0 +1,253 @@
+"""The desktop and local agents share one library and worker. JSON on stdout, errors on stderr."""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sys
+
+from . import __version__, library as lib, media, models, reader, worker
+
+READ = ("works", "coverage", "versions", "query", "get", "context", "frame", "listen")
+CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="afterimage", description="Afterimage · 本地影视观察资料库")
+    root.add_argument("--version", action="version", version=__version__)
+    root.add_argument("--home", type=Path, default=lib.HOME, help="独立资料库和模型设置目录")
+    commands = root.add_subparsers(dest="command", metavar="命令")
+
+    def cmd(name, help, *, mid=False, scope=False):
+        p = commands.add_parser(name, help=help, description=help)
+        if mid:
+            p.add_argument("id", type=int, help="资料库条目编号")
+        if scope:
+            p.add_argument("--title", required=True, help="作品名，与 works 返回值一致")
+            p.add_argument("--through", required=True, help="已看完集数、集数@时:分:秒，或已全部看完时用 end")
+        return p
+
+    cmd("gui", "打开桌面面板")
+    cmd("doctor", "检查本地环境和模型设置，不加载模型")
+    p = cmd("models", "校验配置。传入 --apply 后保存为本资料库设置")
+    p.add_argument("file", type=Path, nargs="?")
+    p.add_argument("--apply", action="store_true")
+    p = cmd("probe", "用原片小段试跑指定模型，不写入资料库")
+    p.add_argument("path")
+    p.add_argument("--kind", choices=("visual", "audio", "asr"), required=True)
+    p.add_argument("--mode", choices=lib.MODES, default="standard")
+    p.add_argument("--track")
+    p.add_argument("--from", dest="start", type=lib.seconds, default=0.)
+    p.add_argument("--to", dest="end", type=lib.seconds, required=True)
+    p.add_argument("--measure-gpu", action="store_true", help="显式采样整机显存占用")
+    cmd("inspect", "识别文件、文件夹、轨道和集数").add_argument("paths", nargs="+")
+    for name, help in (("add", "导入文件或文件夹，不自动启动模型"), ("edit", "修改条目和选轨")):
+        p = cmd(name, help, mid=name == "edit")
+        if name == "add":
+            p.add_argument("paths", nargs="+")
+        p.add_argument("--title")
+        p.add_argument("--ep", type=int, help="文件夹按此起始集数依次编号")
+        p.add_argument("--mode", choices=lib.MODES)
+        p.add_argument("--track", help="全局音轨索引")
+        p.add_argument("--subs", nargs="+", help="字幕文件、#轨道、missing 或 asr")
+    cmd("relink", "核对文件内容并重连原片", mid=True).add_argument("path")
+    cmd("move", "移到队列的指定位置，或恢复已收起项目", mid=True).add_argument("position", type=int)
+    for name, help in (("first", "优先完整处理此集"), ("normal", "取消优先"),
+                       ("archive", "移出队列，保留所有资料")):
+        cmd(name, help, mid=True)
+    cmd("rerun", "重跑选定层，旧版本保留", mid=True).add_argument("--layer", choices=lib.LAYERS)
+    cmd("retry", "重试未完成的失败任务").add_argument("id", nargs="?", type=int)
+    cmd("status", "查看队列、错误和预计剩余时间").add_argument("--all", action="store_true")
+    for name, help in zip(CONTROLS, ("按需启动", "从断点继续", "暂停，保留已加载的模型", "暂停并释放自管资源",
+                                     "保存后停止处理", "保存并退出处理进程和面板")):
+        p = cmd(name, help)
+        if name in ("start", "resume"):
+            p.add_argument("--foreground", action="store_true", help="等处理结束并返回队列状态")
+    commands.add_parser("_worker")
+    cmd("works", "仅列出作品名和独立笔记目录编号")
+    cmd("coverage", "查看可见范围内的集数与资料覆盖", scope=True)
+    cmd("versions", "查看指定条目的历史分析和复核版本", scope=True, mid=True)
+    cmd("get", "读取单条原始记录和图像路径", scope=True).add_argument("ref")
+    for name, help in (("query", "按时间浏览或搜索多集证据"), ("context", "读取指定记录周围的三路证据")):
+        p = cmd(name, help, scope=True)
+        if name == "query":
+            p.add_argument("--episodes", type=int, nargs="+")
+            p.add_argument("--id", type=int)
+            p.add_argument("--from", dest="start", type=lib.seconds, default=0.)
+            p.add_argument("--to", dest="end", type=lib.seconds)
+            p.add_argument("--search", help="原文、描述或标签，不填即可自由浏览")
+            p.add_argument("--version", help="读取指定历史版本")
+            p.add_argument("--overview", action="store_true", help="抽取沿时间分布的浏览入口")
+            p.add_argument("--strict", action="store_true", help="只显示完全落在所选时间内的记录")
+        else:
+            p.add_argument("ref")
+            p.add_argument("--radius", type=lib.seconds, default=5.)
+        p.add_argument("--layer", choices=lib.LAYERS)
+        p.add_argument("--reviews", choices=("first", "only", "all"), default="all")
+        p.add_argument("--detail", action="store_true")
+        p.add_argument("--limit", type=int, default=24)
+        p.add_argument("--offset", type=int, default=0)
+    for name, help in (("frame", "返回关键帧路径，或原片高清画面"), ("listen", "按原片时间返回可听 WAV 数据"),
+                       ("review", "加入独立复核，保留首次观察")):
+        p = cmd(name, help, scope=True, mid=True)
+        if name == "frame":
+            p.add_argument("--at", type=lib.seconds, required=True)
+            p.add_argument("--hd", action="store_true")
+            p.add_argument("--out", type=Path, help="将画面写入一个新文件")
+        else:
+            p.add_argument("--from", dest="start", type=lib.seconds, required=True)
+            p.add_argument("--to", dest="end", type=lib.seconds, required=True)
+        if name == "review":
+            p.add_argument("--layer", choices=("audio", "visual"), required=True)
+        else:
+            p.add_argument("--version")
+            p.add_argument("--raw", action="store_true", help="向标准输出直接写入媒体字节")
+    return root
+
+
+def doctor(home, cfg=None):
+    result = {"version": __version__, "home": str(home), "ffmpeg": bool(shutil.which("ffmpeg")),
+              "ffprobe": bool(shutil.which("ffprobe")), "models": {}}
+    cfg = models.settings(home) if cfg is None else models.validate(cfg)
+    for kind in ("visual", "audio", "asr"):
+        spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
+        if spec:
+            models.validate({kind: spec}, files=True)
+            result["models"][kind] = {"model": spec["model"], "managed": "command" in spec}
+    result["ready"] = bool(result["ffmpeg"] and result["ffprobe"] and
+                           {"visual", "audio"} <= result["models"].keys())
+    return result
+
+
+def ingest(args, db=None):
+    items, errors = [], []
+    for index, path in enumerate(media.videos(args.paths)):
+        try:
+            title, ep = media.identify(path)
+            info = media.inspect(path)
+            if db is None:
+                items.append({"path": str(path), "title": title, "ep": ep, **info})
+                continue
+            exists = db.execute("SELECT id FROM media WHERE path=?", (str(path),)).fetchone()
+            mid = lib.enqueue(db, path, args.title or title, args.ep + index if args.ep is not None else ep, info,
+                              track=args.track, subs=media.sources(args.subs, info), mode=args.mode or "standard")
+            row = lib.medium(db, mid)
+            items.append({"id": mid, "title": row["title"], "ep": row["ep"], "existing": bool(exists),
+                          "needs_subtitles": not json.loads(row["subs"])})
+        except Exception as exc:
+            errors.append({"path": str(path), "error": str(exc)})
+    return {"items": items, "errors": errors}
+
+
+def read(db, a):
+    c = a.command
+    if c == "works":
+        return reader.works(db)
+    scope = reader.Scope.parse(a.title, a.through)
+    if c == "coverage":
+        return reader.coverage(db, scope)
+    if c == "versions":
+        return reader.versions(db, scope, a.id)
+    if c == "get":
+        return reader.query(db, scope, ref=a.ref)
+    if c in ("query", "context"):
+        opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail,
+                    reviews={"first": False, "only": True, "all": None}[a.reviews])
+        if c == "context":
+            return reader.context(db, scope, a.ref, a.radius, **opts)
+        return reader.query(db, scope, episodes=a.episodes, mid=a.id, start=a.start, end=a.end,
+                            version=a.version, search=a.search, overview=a.overview, strict=a.strict, **opts)
+    if c == "review":
+        return {"job": reader.review(db, scope, a.id, a.layer, a.start, a.end)}
+    if c == "listen":
+        data = reader.listen(db, scope, a.id, a.start, a.end, version=a.version)
+        result = {"type": "audio/wav", "start": a.start, "end": a.end}
+    else:
+        at, data = reader.frame(db, scope, a.id, a.at, hd=a.hd, version=a.version)
+        result = {"type": "image/jpeg", "at": at}
+        if isinstance(data, Path):
+            if not a.raw and not a.out:
+                return {**result, "path": str(data)}
+            data = data.read_bytes()
+        if a.out:
+            with a.out.open("xb") as f:
+                f.write(data)
+            return {**result, "path": str(a.out.resolve())}
+    if a.raw:
+        return data
+    return {**result, "base64": base64.b64encode(data).decode("ascii")}
+
+
+def execute(a):
+    home, c = a.home.resolve(), a.command
+    if c in (None, "gui"):
+        from .desktop import launch
+        return launch(home)
+    if c == "_worker":
+        return worker.run(home)
+    if c == "inspect":
+        return ingest(a)
+    if c in ("doctor", "models"):
+        if c == "models" and a.file:
+            cfg = json.loads(a.file.read_text("utf-8-sig"))
+            report = doctor(home, cfg)
+            if a.apply:
+                models.save(home, cfg)
+            return {**report, "saved": a.apply}
+        return doctor(home)
+    if c == "probe":
+        from .pipeline import probe
+        return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track, gpu=a.measure_gpu)
+    with closing(lib.connect(home, readonly=c in READ)) as db:
+        if c in READ or c == "review":
+            return read(db, a)
+        if c == "add":
+            return ingest(a, db)
+        if c == "status":
+            return worker.status(db, archived=a.all)
+        if c in ("start", "resume"):
+            return worker.start(db, foreground=a.foreground)
+        if c in CONTROLS:
+            worker.control(db, c)
+            return {"requested": c}
+        if c == "edit":
+            info = json.loads(lib.medium(db, a.id)["info"])
+            lib.edit(db, a.id, title=a.title, ep=a.ep, mode=a.mode, track=a.track,
+                     subs=media.sources(a.subs, info) if a.subs is not None else None)
+        elif c == "relink":
+            lib.relink(db, a.id, a.path)
+        elif c == "rerun":
+            lib.reset(db, a.id, a.layer)
+        elif c == "retry":
+            return {"queued": lib.retry(db, a.id)}
+        else:
+            lib.rearrange(db, a.id, c, getattr(a, "position", None))
+        return {"id": a.id, "ok": True}
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        if stream:
+            stream.reconfigure(encoding="utf-8")
+    args = parser().parse_args()
+    try:
+        result = execute(args)
+        if result is None or not sys.stdout:
+            return 0
+        if isinstance(result, bytes):
+            sys.stdout.buffer.write(result)
+        else:
+            print(lib.pack(result))
+        return 1 if isinstance(result, dict) and (result.get("errors") or
+                    args.command in ("start", "resume") and result.get("failures")) else 0
+    except Exception as exc:
+        if sys.stderr:
+            print(lib.pack({"error": str(exc) or type(exc).__name__}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

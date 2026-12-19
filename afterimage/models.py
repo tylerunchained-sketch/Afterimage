@@ -17,11 +17,12 @@ from .runtime import Child, Meter
 PROMPTS = {
     "visual": (
         "你在为影视资料库记录按时间排列的独立取样帧。只记录图片直接支持的内容。"
-        "逐镜写中文，交代先后、构图、前后景、外观、位置、视线、表情变化、细小动作、物件与可见环境。"
-        "区分直接看到的变化和无法看到的帧间过程。不同镜头的人物用本镜头外观或位置描述，"
+        "分镜头简练记录前后变化，写清构图、外观、位置、视线、短暂表情、动作、物件和环境。静止或重复帧合写。"
+        "只描述确实看见的姿态与接触关系。不能把前一帧的物品带入后一帧，切勿补全帧间过程。"
+        "不同镜头的人物用本镜头外观或位置描述，"
         "不要编号、命名、认定跨镜头身份，不猜动机、对白、因果和声音。"
         "分行写「画面」「画面文字」「标签」。画面文字按原文抄录，看不清标明，不编字。"
-        "标签用具体可检索的名词和动作。确有影响理解的模糊细节，另写「需复核」和具体疑点。"),
+        "标签用具体可检索的名词和动作。仅在重新细看能核对重要文字或动作时，另写「需复核」和具体疑点。"),
     "audio": (
         "你是影视原声记录员。只依据此段音频，按先后用中文记录实际听到的声音。"
         "留意人声交替、语调、笑声、呼吸、重叠、停顿、细小音效、环境声和配乐的进入与离开。"
@@ -115,10 +116,26 @@ def build_request(spec, kind, start, end, media, review=False):
     else:
         content = [{"type": "input_audio", "input_audio": {
             "data": base64.b64encode(media).decode("ascii"), "format": "wav"}}]
-    content.append({"type": "text", "text": f"片段时长 {end - start:.3f} 秒。\n{prompt}"})
-    return {"model": spec["model"], "messages": [{"role": "user", "content": content}],
+    messages, extra = [], {}
+    if spec.get("structured") and kind in ("audio", "asr"):
+        field = "声音" if kind == "audio" else "听写"
+        system = ("你负责独立听音。只记录这段音频里的声音，不写台词、翻译或情节，不推断声音来自什么画面。"
+                  "听感不明确时注明不确定。") if kind == "audio" else "只做原语言听写。听不清就标注，不补写。"
+        messages.append({"role": "system", "content": system})
+        if kind == "audio" and not review:
+            prompt = ("按先后用两三句中文记录实际声音。人声交替、语调、呼吸、停顿、笑声、轻微的响动、"
+                      "音乐都值得留意。只写听到的，音量低也不等于静音，描述听感即可。")
+        schema = {"type": "object", "properties": {field: {"type": "string"}},
+                  "required": [field], "additionalProperties": False}
+        extra["response_format"] = {"type": "json_schema", "json_schema": {
+            "name": "sound", "strict": True, "schema": schema}}
+    else:
+        prompt = f"片段时长 {end - start:.3f} 秒。\n{prompt}"
+    content.append({"type": "text", "text": prompt})
+    messages.append({"role": "user", "content": content})
+    return {"model": spec["model"], "messages": messages,
             "temperature": 0, "max_tokens": spec.get("max_tokens", 480 if kind == "visual" else 300),
-            **spec.get("options", {})}
+            **spec.get("options", {}), **extra}
 
 
 def _request(url, timeout, data=None, key_env=None):
@@ -200,11 +217,15 @@ class Engine:
             data = json.loads(buf)
             choice = data["choices"][0]
             text = choice["message"]["content"]
-            if not isinstance(text, str) or not text.strip():
+            raw = text
+            if spec.get("structured") and kind != "visual" and choice.get("finish_reason") != "length":
+                text = json.loads(raw)["声音" if kind == "audio" else "听写"]
+            if not isinstance(text, str) or not text.strip(" .…\n\r\t"):
                 raise ModelError("模型没有给出可用记录，请核对模型能力和输出长度")
         except (json.JSONDecodeError, KeyError, IndexError, TypeError, UnicodeError) as exc:
             raise ModelError("模型返回格式异常，未记作观察") from exc
         finally:
             self.meter.tick(self.child)
-        return {"raw": text, "finish": choice.get("finish_reason"), "elapsed": round(time.monotonic() - t, 4),
+        return {"raw": text, **({"response": raw} if raw != text else {}), "finish": choice.get("finish_reason"),
+                "elapsed": round(time.monotonic() - t, 4),
                 "usage": data.get("usage", {})}
