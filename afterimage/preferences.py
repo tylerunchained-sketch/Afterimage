@@ -85,6 +85,8 @@ class ProbeDialog(QDialog):
         self.setMinimumWidth(485)
         self.kind = combo(KINDS)
         self.mode = combo([(lib.LABELS[m], m) for m in lib.MODES])
+        self.visual_type = combo([(lib.LABELS[m], m) for m in lib.VISUAL_TYPES])
+        self.kind.currentIndexChanged.connect(lambda: self.visual_type.setEnabled(self.kind.currentData() == "visual"))
         self.track = combo([(name, key) for key, name in info["audio"].items()])
         self.track.setCurrentIndex(self.track.findData(info["track"]))
         self.start, self.end = QLineEdit("0"), QLineEdit(str(min(6., info["duration"])))
@@ -92,6 +94,7 @@ class ProbeDialog(QDialog):
         form = QFormLayout()
         form.addRow("测试内容", self.kind)
         form.addRow("分析档位", self.mode)
+        form.addRow("画面类型", self.visual_type)
         form.addRow("音轨", self.track)
         form.addRow("起止时间", box(self.start, label("至"), self.end))
         layout = QVBoxLayout(self)
@@ -201,6 +204,7 @@ class ModelPage(QWidget):
         except ValueError as exc:
             return error(self, exc)
         kind, mode = dialog.kind.currentData(), dialog.mode.currentData()
+        visual_type = dialog.visual_type.currentData()
         track, gpu = dialog.track.currentData(), dialog.gpu.isChecked()
         self.window.testing = True
         self.probe_button.setEnabled(False)
@@ -209,7 +213,7 @@ class ModelPage(QWidget):
         def task():
             from .pipeline import probe
             return probe(self.home, path, kind, start, end, mode, track, gpu=gpu,
-                         check=self.window.check_probe)
+                         check=self.window.check_probe, visual_type=visual_type)
 
         def finished():
             self.window.testing = False

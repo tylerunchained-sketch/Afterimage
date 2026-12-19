@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from . import library as lib, media, models, sampling
+from . import library as lib, media, models, recheck, sampling
 from .observations import UNCERTAIN, brief, visual_text
 
 REVISION = 1
@@ -68,9 +68,7 @@ def doubts(kind, result):
     flags = []
     if result.get("finish") in ("length", "max_tokens"):
         flags.append("输出未完")
-    reason = re.search(r"需复核[：:*\s]*([^\n]*)", raw)
-    if ((reason and not re.fullmatch(r"(?:没有|无疑点|无需|无|否|无须复核)[。.!！ ]*", reason[1]))
-            or re.search(r"看不清|听不清|无法辨认", raw)):
+    if any(recheck.questions(raw)) or re.search(r"看不清|听不清|无法辨认", raw):
         flags.append("辨识疑点")
     if kind == "audio" and result.get("peak") and re.fullmatch(
             r"(声音[：: ]*)?(静音|无声|没有声音|完全无声|未检测到声音)[。.!！ ]*", raw):
@@ -80,12 +78,12 @@ def doubts(kind, result):
     return flags
 
 
-def observe(engine, spec, kind, start, end, payload, check, *, review=False):
+def observe(engine, spec, kind, start, end, payload, check, *, review=False, visual_type="general"):
     """Bound retries per window. A retry never writes a second record for the same input."""
     for attempt in range(3):
         check()
         try:
-            result = engine.ask(spec, kind, start, end, payload, check, review=review)
+            result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type)
             result["attempts"] = attempt + 1
             return result
         except (OSError, http.client.HTTPException, models.ModelError):
@@ -103,6 +101,7 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
                 item["path"], info, params, check, boundaries, start=start, stop=stop):
             # Keep all the selected frames, splitting full-HD reviews into balanced requests.
             groups = 1
+            detail = sampling.detailed_still(chosen, cuts)
             if params.get("per_shot"):
                 pixels = sum(s.frame.width * s.frame.height for s in chosen)
                 groups = min(len(chosen), 1 + (pixels - 1) // (3 * 1920 * 1080))
@@ -110,19 +109,26 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
                 lo, hi = i * len(chosen) // groups, (i + 1) * len(chosen) // groups
                 images = [(s.time, sampling.jpeg(s.frame, None if params.get("per_shot") else params["width"]))
                           for s in chosen[lo:hi]]
+                facts = {"cuts": cuts}
+                if detail and not lo:
+                    frame = chosen[0].original
+                    images[0] = chosen[0].time, sampling.jpeg(frame, 1920 if frame.width > 1920 else None)
+                    facts["detail_at"] = chosen[0].time
                 yield (a if not lo else chosen[lo].time, b if hi == len(chosen) else chosen[hi].time,
-                       images, {"cuts": cuts})
+                       images, facts)
     else:
         yield from sampling.audio_windows(item["path"], item["track"], params, check, start=start, stop=stop)
 
 
-def analyze(engine, spec, kind, a, b, payload, facts, check, review=False):
+def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, visual_type="general"):
     if payload is None:
         text = "此处无音频样本" if facts.get("gap") else "静音（解码样本全零）"
         return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
-    result = observe(engine, spec, kind, a, b, payload, check, review=review)
+    if "detail_at" in facts:
+        visual_type = "detail"
+    result = observe(engine, spec, kind, a, b, payload, check, review=review, visual_type=visual_type)
     result.update(facts, method="model")
     result["flags"] = doubts(kind, result)
     if kind == "visual":
@@ -169,20 +175,46 @@ def _source(db, item, check):
 
 
 def process(db, home, item, engine, check):
-    _source(db, item, check)
     kind = kind_for(item)
+    review = bool(item["parent"])
+    prior = {}
+    if kind == "visual" and item["version"]:
+        existing = db.execute("SELECT provenance FROM runs WHERE version=?", (item["version"],)).fetchone()
+        if existing:
+            prior = json.loads(existing[0])
+    # Never reclassify a started review, and never narrow a user-requested range.
+    focus = prior.get("focus")
+    if not prior and recheck.is_automatic(item):
+        focus = recheck.pending_plan(db, item)
+        if not focus:
+            return "noted"
+    _source(db, item, check)
     if kind == "subtitles":
         _subtitles(db, item, check)
         return
     cfg = models.settings(home)
     # A track containing only true zero samples can be classified without any model.
     spec = resolve(cfg, kind) if kind == "visual" else cfg.get(kind) or cfg.get("audio")
-    review = bool(item["parent"])
     params = sampling.profile(item["mode"], kind, review)
     provenance = {"revision": REVISION, "kind": kind, "mode": item["mode"],
                   "sampling": params, "review": review}
+    visual_type = "general"
+    if kind == "visual":
+        visual_type = json.loads(item["info"]).get("visual_type", "general")
+        if prior and "visual_type" not in prior:
+            # An interrupted 0.2.0 run continues with its exact prompt and sampling.
+            visual_type = "legacy"
+        else:
+            provenance["visual_type"] = visual_type
+            if not review:
+                params["detail"] = True
+                provenance["detail_prompt"] = lib.key(models.VISUAL["detail"])
+            if focus:
+                provenance["focus"] = focus
+                params.update(focused=True, frames=3 if item["mode"] == "standard" else 6)
     if spec:
-        prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review)
+        prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review,
+                                      visual_type=visual_type)
         provenance.update(models.identify(spec), prompt=lib.key(prompt["messages"]))
     boundaries = set()
     if kind == "visual":
@@ -191,18 +223,29 @@ def process(db, home, item, engine, check):
     else:
         provenance["track"] = item["track"]
     n, cursor = lib.begin_run(db, item, provenance)
-    end = item["hi"] if review else item["duration"]
+    ranges = focus["ranges"] if focus else [[item["lo"] or 0, item["hi"] if review else item["duration"]]]
+    end = ranges[-1][1]
     if n and cursor >= end - (.000063 if kind == "visual" else .05):
         return
     before = time.monotonic()
-    for a, b, payload, facts in windows(item, kind, params, check, cursor, end, boundaries):
+    def segments():
+        for left, right in ranges:
+            if right > cursor:
+                yield from windows(item, kind, params, check, max(cursor, left), right, boundaries)
+
+    for a, b, payload, facts in segments():
         check()
-        result = analyze(engine, spec, kind, a, b, payload, facts, check, review)
+        result = analyze(engine, spec, kind, a, b, payload, facts, check, review, visual_type=visual_type)
         if lib.signature(item["path"]) != item["stat"]:
             raise ValueError("处理期间原片发生变化，请核实后重连")
         follow = None
         if kind != "asr" and not review and cfg.get("auto_review", True) and result["flags"]:
-            follow = "、".join(result["flags"])
+            if kind == "visual":
+                plan = recheck.plan(result, item["mode"], a, b, [t for t, _ in payload])
+                if plan:
+                    follow = "自动复核 · " + "、".join(recheck.TOPICS[t] for t in plan["topics"])
+            else:
+                follow = "、".join(result["flags"])
         with lib.transaction(db):
             # Serialize publishing a file and its reference with reclaiming unreferenced files.
             if not lib.active(db, item):
@@ -219,7 +262,8 @@ def process(db, home, item, engine, check):
         raise ValueError(f"音轨在 {lib.stamp(cursor)} 结束，已保留此前记录，请核对时长")
 
 
-def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=False, check=None):
+def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=False, check=None,
+          visual_type="general"):
     """No catalogue writes, including on success. All sample bytes stay in memory."""
     from .runtime import Meter, exclusive
     path = str(Path(path).resolve())
@@ -232,6 +276,8 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
         raise ValueError("请选择有效音轨")
     spec = resolve(models.settings(home), kind)
     params = sampling.profile(mode, kind)
+    if kind == "visual":
+        params["detail"] = True
     observations = []
     with exclusive(home, "engine"):
         engine = models.Engine(Meter(gpu))
@@ -239,7 +285,7 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
         t = time.monotonic()
         try:
             for a, b, payload, facts in windows(item, kind, params, check, start, end):
-                result = analyze(engine, spec, kind, a, b, payload, facts, check)
+                result = analyze(engine, spec, kind, a, b, payload, facts, check, visual_type=visual_type)
                 if kind == "visual":
                     result["frames"] = [at for at, _ in payload]
                 observations.append({"start": a, "end": b, **result})

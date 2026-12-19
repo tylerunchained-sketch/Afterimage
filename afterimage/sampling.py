@@ -38,6 +38,7 @@ class Sample:
     frame: av.VideoFrame
     delta: float
     cut: bool = False
+    original: av.VideoFrame | None = None
 
 
 def jpeg(frame, width=None):
@@ -58,6 +59,14 @@ def choose(samples, count):
             return distance * (1 + min(20, samples[i].delta) / 18)
         chosen.add(max((i for i in range(len(samples)) if i not in chosen), key=score))
     return [samples[i] for i in sorted(chosen)], [samples[i].time for i in cuts]
+
+
+def detailed_still(chosen, cuts):
+    """Retain one sharper view when several near-still samples precede a cut."""
+    if not cuts or chosen[0].original is None:
+        return False
+    still = [s for s in chosen if s.time < cuts[0]]
+    return len(still) >= 3 and all(s.delta < 1 for s in still[1:])
 
 
 def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None):
@@ -97,7 +106,8 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
             target = span * (.72 if active > 8 else 1 if active > 2.5 else 1.2)
             pause = age >= target * .76 and round(t * 5) in boundaries
             if buf and ((cut and (cfg.get("per_shot") or cuts + 1 >= count or age >= target * .60)) or
-                        ((pause or age >= target) and stop - t > .85) or age >= span * 1.42):
+                        (not cfg.get("focused") and ((pause or age >= target) and stop - t > .85
+                                                      or age >= span * 1.42))):
                 yield start, t, *choose(buf, count)
                 buf, cuts, motion, start = [], 0, 0., t
             if buf and not cut and t - buf[-1].time < stride and delta < 6:
@@ -105,10 +115,12 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
             if buf:
                 cuts += int(cut)
                 motion += min(25, delta)
+            original = frame if (not buf and cfg.get("detail") and frame.width > width
+                                 and frame.width >= frame.height) else None
             if frame.width > width:
                 frame = frame.reformat(width=width, height=max(2, round(frame.height * width / frame.width)),
                                        format="yuv420p")
-            buf.append(Sample(t, frame, delta, cut))
+            buf.append(Sample(t, frame, delta, cut, original))
         if not buf:
             raise ValueError("所选时间内未读到带时间的画面")
         if stop - last > max(2., span * .6):

@@ -14,6 +14,7 @@ HOME = Path(os.environ.get("AFTERIMAGE_HOME") or
             Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Afterimage").resolve()
 LAYERS = ("subtitles", "visual", "audio")
 MODES = ("standard", "deep")
+VISUAL_TYPES = ("general", "animation", "live")
 ASR = ["@asr"]
 SKIP = ["@missing"]
 PERSON_CODE = re.compile(r"(?:人物|角色|男生|女生|男子|女子|人)[ #_\-]*(?:\d+|[A-ZＡ-Ｚ])(?![a-zA-Z0-9])")
@@ -21,7 +22,8 @@ BAD_CLOCK = "模型标注时间越界，请以原片时间为准"
 LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
           "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
-          "paused": "已暂停", "stopped": "已停止", "idle": "空闲"}
+          "paused": "已暂停", "stopped": "已停止", "idle": "空闲", "noted": "已留疑",
+          "general": "通用", "animation": "动画", "live": "真人"}
 
 
 def pack(obj):
@@ -209,13 +211,15 @@ def _validate(title, ep, mode, track, subs, info):
                 raise ValueError(f"找不到字幕 {source}")
 
 
-def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"):
+def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard", visual_type="general"):
+    if visual_type not in VISUAL_TYPES:
+        raise ValueError("画面类型可选通用、动画或真人")
     path = str(Path(path).resolve(strict=True))
     track = info["track"] if track is None else str(track)
     subs = list(dict.fromkeys(info["subs"] if subs is None else subs))
     _validate(title, ep, mode, track, subs, info)
     stat = signature(path)
-    info = {**info, "sample_id": sample_id(path)}
+    info = {**info, "sample_id": sample_id(path), "visual_type": visual_type}
     with transaction(db):
         row = db.execute("SELECT * FROM media WHERE path=?", (path,)).fetchone()
         if row:
@@ -244,7 +248,7 @@ def _reset(db, row, layers, force):
                    (state, int(force), row["id"], layer))
 
 
-def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None):
+def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visual_type=None):
     with transaction(db):
         row = medium(db, mid)
         new = {**row, **{k: v for k, v in dict(title=title, ep=ep, mode=mode, track=track).items()
@@ -254,16 +258,23 @@ def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None):
             new["subs"] = pack(list(dict.fromkeys(subs)))
         # Renaming an offline film must not require any of its old sidecars.
         selected = json.loads(new["subs"])
+        info = json.loads(row["info"])
         _validate(new["title"], new["ep"], new["mode"], new["track"],
-                  selected if subs is not None or selected == ASR else [], json.loads(row["info"]))
+                  selected if subs is not None or selected == ASR else [], info)
         layers = set()
+        if visual_type is not None and visual_type != info.get("visual_type", "general"):
+            if visual_type not in VISUAL_TYPES:
+                raise ValueError("画面类型可选通用、动画或真人")
+            info["visual_type"] = visual_type
+            new["info"] = pack(info)
+            layers.add("visual")
         if row["mode"] != new["mode"]:
             layers.update(("visual", "audio"))
         if row["track"] != new["track"]:
             layers.add("audio")
         if row["subs"] != new["subs"] or new["subs"] == pack(ASR) and "audio" in layers:
             layers.add("subtitles")
-        db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs
+        db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs, info=:info
                       WHERE id=:id""", new)
         _reset(db, new, layers, False)
 

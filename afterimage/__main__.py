@@ -11,7 +11,7 @@ import sys
 
 from . import __version__, library as lib, media, models, reader, worker
 
-READ = ("works", "coverage", "versions", "query", "get", "context", "frame", "listen")
+READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "frame", "listen")
 CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
 
 
@@ -39,6 +39,7 @@ def parser():
     p.add_argument("path")
     p.add_argument("--kind", choices=("visual", "audio", "asr"), required=True)
     p.add_argument("--mode", choices=lib.MODES, default="standard")
+    p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, default="general")
     p.add_argument("--track")
     p.add_argument("--from", dest="start", type=lib.seconds, default=0.)
     p.add_argument("--to", dest="end", type=lib.seconds, required=True)
@@ -51,6 +52,7 @@ def parser():
         p.add_argument("--title")
         p.add_argument("--ep", type=int, help="文件夹按此起始集数依次编号")
         p.add_argument("--mode", choices=lib.MODES)
+        p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, help="画面类型，通用、动画或真人")
         p.add_argument("--track", help="全局音轨索引")
         p.add_argument("--subs", nargs="+", help="字幕文件、#轨道、missing 或 asr")
     cmd("relink", "核对文件内容并重连原片", mid=True).add_argument("path")
@@ -82,6 +84,9 @@ def parser():
     cmd("coverage", "查看可见范围内的集数与资料覆盖", scope=True)
     cmd("versions", "查看指定条目的历史分析和复核版本", scope=True, mid=True)
     cmd("get", "读取单条原始记录和图像路径", scope=True).add_argument("ref")
+    p = cmd("compare", "按镜头取首、中、末关键帧，或只取指定时刻前后的图", scope=True)
+    p.add_argument("ref")
+    p.add_argument("--at", type=lib.seconds, help="原片时间")
     for name, help in (("query", "按时间浏览或搜索多集证据"), ("context", "读取指定记录周围的三路证据")):
         p = cmd(name, help, scope=True)
         if name == "query":
@@ -99,6 +104,7 @@ def parser():
         p.add_argument("--layer", choices=lib.LAYERS)
         p.add_argument("--reviews", choices=("first", "only", "all"), help="首次、复核，或包括已替代记录的全部结果")
         p.add_argument("--detail", action="store_true")
+        p.add_argument("--notes", action="store_true", help="读取完整观察和切换时间，省去原始响应和图片清单")
         p.add_argument("--limit", type=int, default=24)
         p.add_argument("--offset", type=int, default=0)
     for name, help in (("frame", "返回关键帧路径，或原片高清画面"), ("listen", "按原片时间返回可听 WAV 数据"),
@@ -144,9 +150,11 @@ def ingest(args, db=None):
                 continue
             exists = db.execute("SELECT id FROM media WHERE path=?", (str(path),)).fetchone()
             mid = lib.enqueue(db, path, args.title or title, args.ep + index if args.ep is not None else ep, info,
-                              track=args.track, subs=media.sources(args.subs, info), mode=args.mode or "standard")
+                              track=args.track, subs=media.sources(args.subs, info), mode=args.mode or "standard",
+                              visual_type=args.visual_type or "general")
             row = lib.medium(db, mid)
             items.append({"id": mid, "title": row["title"], "ep": row["ep"], "existing": bool(exists),
+                          "visual_type": json.loads(row["info"]).get("visual_type", "general"),
                           "needs_subtitles": not json.loads(row["subs"])})
         except Exception as exc:
             errors.append({"path": str(path), "error": str(exc)})
@@ -164,8 +172,10 @@ def read(db, a):
         return reader.versions(db, scope, a.id)
     if c == "get":
         return reader.query(db, scope, ref=a.ref)
+    if c == "compare":
+        return reader.compare(db, scope, a.ref, a.at)
     if c in ("query", "context"):
-        opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail,
+        opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail, notes=a.notes,
                     reviews={"first": False, "only": True}.get(a.reviews, a.reviews))
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)
@@ -211,7 +221,8 @@ def execute(a):
         return doctor(home)
     if c == "probe":
         from .pipeline import probe
-        return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track, gpu=a.measure_gpu)
+        return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track,
+                     gpu=a.measure_gpu, visual_type=a.visual_type)
     maintenance = c in ("remove", "reclaim")
     if maintenance and not (home / "catalog.sqlite3").is_file():
         raise FileNotFoundError("尚未建立资料库")
@@ -236,7 +247,7 @@ def execute(a):
             return {"requested": c}
         if c == "edit":
             info = json.loads(lib.medium(db, a.id)["info"])
-            lib.edit(db, a.id, title=a.title, ep=a.ep, mode=a.mode, track=a.track,
+            lib.edit(db, a.id, title=a.title, ep=a.ep, mode=a.mode, track=a.track, visual_type=a.visual_type,
                      subs=media.sources(a.subs, info) if a.subs is not None else None)
         elif c == "relink":
             lib.relink(db, a.id, a.path)

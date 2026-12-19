@@ -6,11 +6,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QMenu, QProgressBar,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from . import importer, library as lib, media, worker
+from . import importer, library as lib, media, progress, worker
 from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
 
 COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236",
-          "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3"}
+          "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3", "noted": "#8a95a3"}
 
 
 class QueuePage(QWidget):
@@ -33,7 +33,8 @@ class QueuePage(QWidget):
         controls = box(self.count, box(self.summary, self.activity, vertical=True, gap=4),
                        self.pause, self.release, self.start, gap=12)
         controls.setStretch(1, 1)
-        self.summary_box = panel(controls, self.progress)
+        self.steps = label("", "muted", True)
+        self.summary_box = panel(controls, self.progress, self.steps, gap=9)
         self.title = label("", "h2")
         self.archive = QCheckBox("显示已移出")
         self.archive.toggled.connect(self.refresh)
@@ -48,7 +49,7 @@ class QueuePage(QWidget):
         warning.setStretch(0, 1)
         warning.setContentsMargins(15, 9, 12, 9)
         self.waiting.setLayout(warning)
-        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "进度"],
+        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "总进度"],
                           [0, 65, 70, 90, 106, 106, 80], 50)
         self.view.itemSelectionChanged.connect(self.selected)
         self.view.cellDoubleClicked.connect(lambda *_: self.edit())
@@ -101,12 +102,14 @@ class QueuePage(QWidget):
         self.down.setEnabled(not archived and self.view.currentRow() + 1 < sum(r["pos"] is not None for r in self.rows))
         self.urgent.setEnabled(not archived)
         self.urgent.setText("取消优先" if row["urgent"] else "优先完成")
-        review = [j for j in row["jobs"] if j["review"]]
+        review = [j for j in row["jobs"] if j["review"] and not j.get("skip") and j["state"] != "noted"]
         done = sum(j["state"] == "done" for j in review)
-        info = [f'条目 #{row["id"]}', format_time(row["duration"]),
+        info = [f'条目 #{row["id"]}', lib.LABELS[row["visual_type"]], format_time(row["duration"]),
                 f'音轨 #{row["track"]}' if row["track"] is not None else "无音轨"]
         if review:
             info.append(f"复核 {done}/{len(review)}")
+        if row["noted"]:
+            info.append(f'另有 {row["noted"]} 段留疑，不重复处理')
         if archived:
             info.append("已移出，资料保留")
         if row["id"] in self.report["blocked"]:
@@ -119,13 +122,13 @@ class QueuePage(QWidget):
         status = worker.status(self.db, archived=self.archive.isChecked())
         if status == self.report:
             return
-        current = self.current()
+        selected = self.current()
         self.report = status
         self.rows = rows = status["items"]
         active = status["worker"]
         paused = status["intent"] == "pause"
         queued = [row for row in rows if row["pos"] is not None]
-        running = next(((row, j) for row in queued for j in row["jobs"] if j["state"] == "running"), None)
+        current, part = progress.stage_in_view(status)
         ready, blocked = status["ready"], status["blocked"]
         self.waiting.setVisible(bool(blocked))
         if blocked:
@@ -142,16 +145,42 @@ class QueuePage(QWidget):
         self.window.add.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
         self.window.folder.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
         self.start.setEnabled(bool(ready or blocked) and (not active or paused))
-        resume = paused or status["interrupted"] or status["intent"] == "release"
+        resume = paused or status["interrupted"] or status["intent"] == "release" or (
+            not active and current and any(j["count"] for j in current["jobs"]))
         self.start.setText("继续处理" if ready and resume else "开始处理")
         self.release.setEnabled(active)
         self.pause.setEnabled(active and not paused)
-        done = sum(all(j["state"] in ("done", "missing") for j in r["jobs"]) for r in queued)
+        done = sum(all(j["state"] in progress.FINISHED for j in r["jobs"]) for r in queued)
         self.count.setText(f'{int(status["progress"] * 100)}%')
         self.progress.setValue(int(status["progress"] * 1000))
         total = len(queued)
         headline = f"已完成 {done} / {total} 项" if total else "尚未加入影片"
         activity = "按需处理，队列完成后自动释放自管模型。"
+        self.steps.hide()
+        if current and part in current["stages"]:
+            stage = current["stages"][part]
+            self.count.setText(f'{int(stage["progress"]*100)}%')
+            self.progress.setValue(int(stage["progress"]*1000))
+            headline = progress.NAMES[part]
+            if part.endswith("_review"):
+                headline += f'  {stage["done"]}/{stage["total"]} 段'
+            if stage["eta"] is not None:
+                headline += "  ·  本步约剩 " + format_time(stage["eta"])
+            activity = f'《{current["title"][:24]}》第 {current["ep"]} 集'
+            if not active:
+                activity += "  ·  " + ("进度已保存" if current["progress"] else "等待开始")
+            later = []
+            for key, other in current["stages"].items():
+                if key != part and other["pending"]:
+                    count = f' {other["pending"]} 段' if key.endswith("_review") else ""
+                    later.append(progress.NAMES[key] + count)
+            estimate = ("已排任务约剩 " + format_time(status["eta"]) if status["eta"] is not None
+                        else "队列总时间待估")
+            if part in ("visual", "audio") and stage["progress"] < 1:
+                estimate += "，可能新增复核"
+            upcoming = "本集后续  " + " → ".join(later) if later else "本集当前为最后一步"
+            self.steps.setText(f"{upcoming}   ·   {estimate}   ·   已完成 {done}/{total} 项")
+            self.steps.show()
         if status["last_error"]:
             activity = status["last_error"][:140]
         elif status["interrupted"]:
@@ -160,12 +189,9 @@ class QueuePage(QWidget):
             activity = "正在保存进度并释放自管模型…"
         elif paused:
             activity = "已请求暂停，当前模型暂时保留。" if active else "已暂停，进度已保存。"
-        elif running:
-            row, job = running
-            name = "听写" if job["kind"] == "asr" else lib.LABELS[job["layer"]]
-            eta = "队列剩余 " + format_time(status["eta"]) if status["eta"] is not None else (
-                "本层剩余 " + format_time(job["eta"]) if "eta" in job else "正在估算剩余时间")
-            activity = f'{row["title"][:26]} · 第 {row["ep"]} 集 · {name}{"复核" if job["review"] else ""}   {eta}'
+        elif current:
+            if active and not status["current"]:
+                activity += "  ·  准备中"
         elif blocked:
             activity = f"开始后先处理可用的 {len(ready)} 项。" if ready else "尚未开始，需先决定如何处理字幕。"
         elif status["failures"]:
@@ -187,15 +213,16 @@ class QueuePage(QWidget):
         view.setRowCount(len(rows))
         index = 0
         for i, row in enumerate(rows):
-            if current and row["id"] == current["id"]:
+            if selected and row["id"] == selected["id"]:
                 index = i
             prefix = "已移出 · " if row["pos"] is None else "优先 · " if row["urgent"] else ""
             cell(view, i, 0, prefix + row["title"], data=row["id"])
             cell(view, i, 1, row["ep"])
             cell(view, i, 2, lib.LABELS[row["mode"]])
             for col, layer in enumerate(lib.LAYERS, 3):
-                jobs = [j for j in row["jobs"] if j["layer"] == layer]
-                job = next((j for j in jobs if j["state"] in ("running", "failed", "pending")), jobs[0])
+                jobs = [j for j in row["jobs"] if j["layer"] == layer and not j.get("skip")]
+                job = next((j for state in ("running", "failed", "pending") for j in jobs if j["state"] == state),
+                           jobs[0])
                 state = job["state"]
                 text = "等字幕" if row["id"] in blocked and state == "pending" else lib.LABELS[state]
                 if job["review"]:
@@ -314,7 +341,8 @@ class QueuePage(QWidget):
         if dialog.exec():
             try:
                 lib.edit(self.db, mid, title=row["title"], ep=row["ep"], track=row["track"],
-                         mode=row["mode"], subs=row["subs"] if row["subs"] != previous else None)
+                         mode=row["mode"], visual_type=row["visual_type"],
+                         subs=row["subs"] if row["subs"] != previous else None)
                 self.refresh()
             except Exception as exc:
                 error(self, exc)

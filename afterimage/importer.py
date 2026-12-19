@@ -27,7 +27,8 @@ def scan(paths):
 
 def editable(db, mid):
     row = lib.medium(db, mid)
-    return {**row, "info": json.loads(row["info"]), "subs": json.loads(row["subs"])}
+    info = json.loads(row["info"])
+    return {**row, "info": info, "subs": json.loads(row["subs"]), "visual_type": info.get("visual_type", "general")}
 
 
 def pick_subtitles(parent, video):
@@ -110,6 +111,8 @@ class ImportDialog(QDialog):
         self.ep = QSpinBox()
         self.ep.setRange(0, 999999)
         self.mode = combo([(lib.LABELS[m], m) for m in lib.MODES])
+        self.visual_type = combo([(lib.LABELS[m], m) for m in lib.VISUAL_TYPES])
+        self.visual_type.setToolTip("只改变画面描述的侧重点。混合画面或不确定时选通用。")
         self.track = combo()
         self.policy = combo([("使用下方字幕", "text"), ("标记缺失，继续分析", "missing"),
                              ("从原声听写", "asr"), ("暂不决定，等待补选", "wait")])
@@ -119,7 +122,7 @@ class ImportDialog(QDialog):
         form.setHorizontalSpacing(14)
         form.setVerticalSpacing(10)
         form.addRow("作品名", self.title)
-        form.addRow("集数", box(self.ep, label("分析档位"), self.mode))
+        form.addRow("集数", box(self.ep, label("档位"), self.mode, label("画面类型"), self.visual_type, gap=7))
         form.addRow("音轨", self.track)
         form.addRow("字幕", self.policy)
         self.subs = QListWidget()
@@ -134,7 +137,7 @@ class ImportDialog(QDialog):
         editor = panel(self.file, form, self.hint, box(label("选择字幕，可同时保留原文和译文", "small"), None, add),
                        self.subs, self.policy_note)
         editor.setMinimumWidth(470)
-        self.notice = label("仅加入队列，点击开始后才处理。" if not self.editing else "修改轨道只重做受影响的层。", "muted")
+        self.notice = label("仅加入队列，点击开始后才处理。" if not self.editing else "改画面类型只重做画面，旧版保留。", "muted")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(15)
@@ -176,7 +179,7 @@ class ImportDialog(QDialog):
                     if self.subs.item(i).checkState() == Qt.Checked]
         subs = {"asr": lib.ASR, "missing": lib.SKIP, "wait": [], "text": selected}[self.policy.currentData()]
         row.update(title=self.title.text().strip(), ep=self.ep.value(), track=self.track.currentData(),
-                   mode=self.mode.currentData(), subs=subs)
+                   mode=self.mode.currentData(), visual_type=self.visual_type.currentData(), subs=subs)
         self.draw_row(self.current)
 
     def select(self, index, *_):
@@ -189,6 +192,7 @@ class ImportDialog(QDialog):
         self.title.setText(row["title"])
         self.ep.setValue(row["ep"])
         self.mode.setCurrentIndex(self.mode.findData(row["mode"]))
+        self.visual_type.setCurrentIndex(self.visual_type.findData(row.get("visual_type", "general")))
         self.file.setText(Path(row["path"]).name)
         self.file.setToolTip(row["path"])
         self.track.clear()
@@ -254,7 +258,7 @@ class ImportDialog(QDialog):
         choices = [QCheckBox(s) for s in ("统一作品名", f"从第 {row['ep']} 集起，按列表顺序连续编号",
                                             "统一分析档位", "选择相同编号的音轨（存在时）",
                                             "使用相同的内嵌字幕编号（存在时）",
-                                            "将此缺字幕处理方式用于所有待选项")]
+                                            "将此缺字幕处理方式用于所有待选项", "统一画面类型")]
         internal = [s for s in row["subs"] if s.startswith("#")]
         choices[3].setEnabled(row["track"] is not None)
         choices[4].setEnabled(bool(internal))
@@ -265,7 +269,7 @@ class ImportDialog(QDialog):
         layout.addLayout(box(None, button("取消", dialog.reject), button("应用", dialog.accept, "primary")))
         if not dialog.exec():
             return
-        title, ep, mode, track, subs, missing = [c.isChecked() for c in choices]
+        title, ep, mode, track, subs, missing, visual_type = [c.isChecked() for c in choices]
         template = row.copy()
         for i, target in enumerate(self.rows):
             if title:
@@ -274,6 +278,8 @@ class ImportDialog(QDialog):
                 target["ep"] = template["ep"] + i
             if mode:
                 target["mode"] = template["mode"]
+            if visual_type:
+                target["visual_type"] = template["visual_type"]
             if track and template["track"] in target["info"]["audio"]:
                 target["track"] = template["track"]
             if subs and target is not row and all(s in target["info"]["subtitles"] for s in internal):

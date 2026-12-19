@@ -15,13 +15,15 @@ from urllib.parse import urlsplit
 from . import library as lib
 from .runtime import Child, Meter
 
-PROMPTS = {
-    "visual": (
+_GROUNDING = (
         "把这些取样帧按镜头写成中文视觉观察。只使用图中可以逐项核实的信息。"
         "先写前景对画面的分割和遮挡，用形状、颜色、位置、粗细和朝向描述看不到全貌的部分。"
         "再描述中景和背景的可见物件和排列。写清人物衣着、身体位置、姿态、视线、短暂表情及可见动作变化。"
         "分不清用途就只写外观，不根据局部猜整个物件或场所。不解释画外环境、声音和情节。"
-        "每次用镜头内位置或衣着区分人，不编号、不认人。不补全遮挡处或未采到的过程。"
+        "每次用镜头内位置或衣着区分人，不编号、不认人。不补全遮挡处或未采到的过程。")
+
+PROMPTS = {
+    "visual": (_GROUNDING +
         "相同构图合并，别逐帧重复。分行写「画面」「画面文字」「标签」。字迹清楚才抄原字，"
         "标签只从上文直接摘取。重要模糊细节另列「需复核」和位置。"),
     "audio": (
@@ -38,6 +40,28 @@ PROMPTS = {
 
 class ModelError(RuntimeError):
     pass
+
+
+_STORY = (
+    "按镜头写简洁的中文观影笔记，读者看不到图片。每镜先概括主要人物或物件、景别、朝向和发生的变化。再补充能帮助理解的视线、微表情、手势、人与物的接触、衣着、环境与构图光色。"
+    "对照每张图，注意上一张未露出而下一张露出的部分。看得出是人或常见物就用自然称呼。遮挡物看不全时只写颜色、形状和位置，勿猜场所、用途、画外环境或遮挡处。"
+    "每镜只用外观或位置指人，不命名、不编号、不猜测身份、动机、声音或帧间动作。合并静止帧。"
+    "有清楚原字才写「画面文字」。仅当放大或密取样可能补足关键动作、表情或文字时另列「需复核：第几图＋疑点」。不写空项和标签。")
+
+VISUAL = {
+    "general": (
+        "按镜头写中文视觉观察。先看主体和可辨认的细节，再看前景是否有遮挡、背景物件如何排列。只写图中能逐项核实的内容。"
+        "能辨清的人物要像看电影一样描述：什么景别，面朝哪边，目光、表情、肢体动作、手中物品及前后变化。用本镜头位置、衣着或发型指人，不认人，不编号。"
+        "分不清用途的物件只写颜色、位置和外形，不从局部猜整个物件或场所，不能凭遮挡推断后面有什么。不要补全帧间动作、声音、心理或剧情。"
+        "每镜一段，首句先说主体和变化，重复构图合写。有可读原字才另列「画面文字」。仅对高清或加密取样可以看清的关键动作、表情或文字写「需复核：第几图＋疑点」。不列标签和空项。"),
+    "animation": _STORY + "这是动画。用普通观众熟悉的称呼描述画中的人物和物件，保留角色有辨识度的发型、衣着，留意短暂反应、停顿与画风变化。不要把五官或头发拆成几何形状。",
+    "live": _STORY + "这是真人影视。留意微表情、目光交接、手势、光影、景深和人物走位。不要把背景的虚影认成人或物件。",
+    "detail": (_GROUNDING +
+               "对能辨认的人物、动物和日常物件直接用自然称呼，别把发型或五官拆成形状。先比较第一张和最后一张中主体朝向、位置、露出范围的变化。"
+               "每镜先用一句话写景别、主体在做什么和前后变化，再补有价值的细节。相同画面合写。只在确有清晰文字时写「画面文字」照抄原字。"
+               "仅对追加画面可能看清的重要动作或文字另写「需复核：第几图和核对点」。省略空项和标签。"),
+    "legacy": PROMPTS["visual"],
+}
 
 
 def _weights(path):
@@ -127,8 +151,8 @@ def identify(spec):
     return {"model": spec["model"], "config": lib.key(spec, files)}
 
 
-def build_request(spec, kind, start, end, media, review=False):
-    prompt = PROMPTS[kind]
+def build_request(spec, kind, start, end, media, review=False, *, visual_type="general"):
+    prompt = VISUAL[visual_type] if kind == "visual" else PROMPTS[kind]
     if review and kind != "visual":
         prompt += " 本次为独立复核。细分前后变化，明确标出仍不确定的部分。"
     if kind == "visual":
@@ -230,8 +254,8 @@ class Engine:
         self.spec = spec
         self.load_time += time.monotonic() - started
 
-    def ask(self, spec, kind, start, end, media, check, *, review=False):
-        payload = build_request(spec, kind, start, end, media, review)
+    def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general"):
+        payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type)
         self.select(spec, check)
         check()
         t = time.monotonic()

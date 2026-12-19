@@ -7,6 +7,7 @@ import re
 from array import array
 from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 from . import library as lib
@@ -96,7 +97,7 @@ def _ref(value):
     return version, int(n)
 
 
-def _present(db, row, detail, low=0., high=math.inf):
+def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
     result = {"ref": f'{row["version"]}/{row["n"]}', "id": row["media"], "episode": row["ep"],
               "layer": row["layer"], "start": row["start"], "end": row["end"], "text": row["brief"]}
     if row["parent"]:
@@ -111,7 +112,11 @@ def _present(db, row, detail, low=0., high=math.inf):
             visible, guessed = visual_text(row["unfiltered"] or row["brief"])
             if guessed and UNCERTAIN not in flags:
                 flags.append(UNCERTAIN)
-        result["text"] = brief(visible)
+        result["text"] = visible if notes else brief(visible)
+        if notes and row["cuts"]:
+            result["cuts"] = json.loads(row["cuts"])
+    elif notes:
+        result["text"] = row["full_text"] or result["text"]
     if row["start"] < low or row["end"] > high:
         result["overlaps_edge"] = True
     if row["kind"] in ("asr", "text"):
@@ -163,7 +168,7 @@ def _landmarks(db, sql, params, order, offset, limit):
 
 def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, search=None,
           version=None, ref=None, detail=False, limit=24, offset=0, overview=False, reviews=None,
-          strict=False):
+          strict=False, notes=False):
     """Time overlaps stay intact. Progress is applied in SQL before search, grouping or pagination."""
     if limit <= 0 or offset < 0 or start < 0 or end is not None and not start < end:
         raise ValueError("检查时间范围、起始位置和每页数量")
@@ -216,6 +221,10 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
              THEN json_extract(n.body,'$.raw') END unfiltered"""
     if detail:
         fields += ",n.body,r.provenance"
+    if notes:
+        fields += """,json_extract(n.body,'$.cuts') cuts,
+            CASE WHEN r.layer='audio' OR json_extract(r.provenance,'$.kind')='asr'
+            THEN json_extract(n.body,'$.raw') END full_text"""
     fields += "," + (_REPLACED if version or reviews is not None else "0") + " AS replaced"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"
     picks = _landmarks(db, sql, params, order, offset, limit) if overview else None
@@ -225,9 +234,36 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         offset = 0
     statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
     rows = db.execute(statement, [*params, limit + 1, offset]).fetchall()
-    result = [_present(db, row, detail, start, end if end is not None else math.inf) for row in rows[:limit]]
+    result = [_present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
+              for row in rows[:limit]]
     return {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
             "sampled": bool(picks)}
+
+
+def compare(db, scope, ref, at=None):
+    """Select a short evidence sequence. A cut suggestion is never a character link."""
+    data = query(db, scope, ref=ref)["items"]
+    if not data or data[0]["layer"] != "visual":
+        raise ValueError(UNAVAILABLE)
+    item = data[0]
+    start, end = item["start"], item["end"]
+    if at is not None and not start <= at < end:
+        raise ValueError("对照时间须在本条画面记录内")
+    edges = [start, *sorted({c for c in item["evidence"].get("cuts", ()) if start < c < end}), end]
+    groups = []
+    for a, b in pairwise(edges):
+        if at is not None and not a <= at < b:
+            continue
+        frames = [f for f in item["frames"] if a <= f["at"] < b]
+        if not frames:
+            continue
+        last = len(frames)-1
+        center = last // 2 if at is None else min(range(len(frames)), key=lambda i: abs(frames[i]["at"]-at))
+        # At a requested instant include its nearest neighbours, otherwise the start, middle and end.
+        indices = {0, center, last} if at is None else {max(0, center-1), center, min(last, center+1)}
+        groups.append({"start": a, "end": b, "available": len(frames),
+                       "frames": [frames[i] for i in sorted(indices)]})
+    return {"ref": ref, "groups": groups, "superseded": bool(item.get("superseded"))}
 
 
 def context(db, scope, ref, radius=5., **kwargs):

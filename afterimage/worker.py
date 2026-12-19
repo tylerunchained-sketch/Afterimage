@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import library as lib
+from . import library as lib, progress, recheck
 from .media import HIDDEN
 from .runtime import Busy, busy, exclusive
 
@@ -88,13 +88,13 @@ def _work(db, home):
             if not item:
                 break
             try:
-                pipeline.process(db, home, item, engine, _check(db, item))
+                outcome = pipeline.process(db, home, item, engine, _check(db, item))
             except lib.Interrupted:
                 lib.finish(db, item, "pending")
             except Exception as exc:
                 lib.finish(db, item, "failed", str(exc) or type(exc).__name__)
             else:
-                lib.finish(db, item, "done")
+                lib.finish(db, item, outcome or "done")
                 db.execute("""UPDATE media SET urgent=0 WHERE id=? AND NOT EXISTS(
                     SELECT 1 FROM jobs j WHERE j.media=? AND j.state IN ('pending','running')
                     AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent)))""",
@@ -134,11 +134,12 @@ def status(db, *, archived=False):
     intent = lib.get(db, "intent", "idle")
     active = busy(lib.home_of(db))
     rows = {m["id"]: {k: m[k] for k in ("id", "title", "ep", "mode", "duration", "pos", "urgent", "track")}
-            | {"jobs": [], "asr": json.loads(m["subs"]) == lib.ASR} for m in db.execute(
+            | {"jobs": [], "asr": json.loads(m["subs"]) == lib.ASR,
+               "visual_type": json.loads(m["info"]).get("visual_type", "general")} for m in db.execute(
                 "SELECT * FROM media WHERE pos IS NOT NULL OR ? ORDER BY pos IS NULL,pos,id", (archived,))}
-    rates = {}
     failures, blocked = [], []
-    for job in db.execute("""SELECT * FROM jobs j WHERE j.parent IS NULL OR
+    for job in db.execute("""SELECT j.*,json_extract(r.provenance, '$.focus') focus FROM jobs j
+            LEFT JOIN runs r ON j.version=r.version WHERE j.parent IS NULL OR
             EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent) ORDER BY j.id"""):
         row = rows.get(job["media"])
         if not row:
@@ -154,43 +155,30 @@ def status(db, *, archived=False):
             failures.append({"id": row["id"], "job": job["id"], "layer": layer, "error": job["error"]})
         if state == "blocked" and row["pos"] is not None:
             blocked.append(row["id"])
-        if through and job["elapsed"] and kind != "subtitles":
-            group = (kind, row["mode"], bool(job["parent"]))
-            secs = rates.setdefault(group, [0., 0.])
-            secs[0] += job["elapsed"]
-            secs[1] += through
+        extra = {}
+        if recheck.is_automatic(job):
+            plan = json.loads(job["focus"]) if job["focus"] else None
+            if not job["version"] and state in progress.BUSY:
+                plan = recheck.pending_plan(db, {**job, "mode": row["mode"]})
+                if not plan:
+                    extra["skip"] = True
+            if plan:
+                ranges = plan["ranges"]
+                extra.update(method="focused", shots=len(ranges))
+                through = sum(max(0., min(b, job["cursor"]) - a) / (b - a) for a, b in ranges)
+                span = len(ranges)
+            else:
+                extra["method"] = "legacy"
         row["jobs"].append({"job": job["id"], "layer": layer, "kind": kind, "state": state,
                             "review": bool(job["parent"]), "range": [lo, hi], "count": job["done"],
                             "through": job["cursor"], "elapsed": round(job["elapsed"], 2),
-                            "progress": 1. if state in ("done", "missing") else round(through / span, 4),
-                            "version": job["version"], "error": job["error"]})
-    estimate = total = complete = 0.
-    unknown = False
-    for row in rows.values():
-        row_total = row_complete = 0.
-        for job in row["jobs"]:
-            if job["state"] == "missing":
-                continue
-            span = job["range"][1] - job["range"][0]
-            row_total += span
-            row_complete += job["progress"] * span
-            if row["pos"] is None or job["state"] not in ("running", "pending") or job["kind"] == "subtitles":
-                continue
-            group = (job["kind"], row["mode"], job["review"])
-            rate = rates.get(group)
-            if rate:
-                job["eta"] = round((1 - job["progress"]) * span * rate[0] / rate[1])
-                estimate += job["eta"]
-            else:
-                unknown = True
-        row["progress"] = round(row_complete / row_total, 4) if row_total else 0.
-        if row["pos"] is not None:
-            total += row_total
-            complete += row_complete
+                            "progress": 1. if state in progress.FINISHED else round(through / span, 4),
+                            "version": job["version"], "error": job["error"], **extra})
+    totals = progress.summarize(rows.values(), blocked)
     ready = [row["id"] for row in rows.values() if row["pos"] is not None and row["id"] not in blocked
              and any(j["state"] in ("pending", "running") for j in row["jobs"])]
     return {"worker": active, "intent": intent, "ready": ready, "interrupted": not active and any(
         j["state"] == "running" for row in rows.values() for j in row["jobs"]),
-        "progress": round(complete / total, 4) if total else 0., "eta": None if unknown else round(estimate),
+        **totals,
         "last_error": lib.get(db, "last_error"), "failures": failures, "blocked": blocked,
         "items": list(rows.values())}
