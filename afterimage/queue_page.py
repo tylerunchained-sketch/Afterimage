@@ -163,9 +163,9 @@ class QueuePage(QWidget):
             self.progress.setValue(int(stage["progress"]*1000))
             headline = progress.NAMES[part]
             if part.endswith("_review"):
-                headline += f'  {stage["done"]}/{stage["total"]} 段'
+                headline += f' {stage["done"]}/{stage["total"]}段'
             if stage["eta"] is not None:
-                headline += "  ·  本步约剩 " + format_time(stage["eta"])
+                headline += " · 本步约剩" + format_time(stage["eta"]).replace(" ", "")
             activity = f'《{current["title"][:24]}》第 {current["ep"]} 集'
             if not active:
                 activity += "  ·  " + ("进度已保存" if current["progress"] else "等待开始")

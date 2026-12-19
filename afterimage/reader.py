@@ -26,10 +26,11 @@ class Scope:
     def parse(cls, title, through):
         if not title or through is None:
             raise ValueError("本次对话看到哪一集、哪个时间？请先确认观看范围。")
+        through = str(through).strip()
         if through in ("end", "看完", "已看完", "全部看完"):
             return cls(title, 2**63 - 1)
-        episode, _, time = str(through).partition("@")
-        if not episode.isdecimal() or "@" in str(through) and not time:
+        episode, _, time = through.partition("@")
+        if not episode.isdecimal() or "@" in through and not time:
             raise ValueError("观看范围格式为 已看完集数 或 集数@时:分:秒")
         return cls(title, int(episode), lib.seconds(time) if time else None)
 

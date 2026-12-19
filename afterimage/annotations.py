@@ -16,6 +16,14 @@ def _allowed(scope, mark):
         scope.at is None or at is not None and at <= scope.at)
 
 
+def _latest(entry, scope, boundary=None):
+    """At the latest visible point prefer the most recent decision, including withdrawal."""
+    eligible = (x for x in reversed(entry.get("checks", []))
+                if _allowed(scope, x) and (boundary is None or x["requires"] == boundary))
+    return max(eligible, key=lambda x: (x["requires"][0], math.inf if x["requires"][1] is None
+                                        else x["requires"][1]), default=None)
+
+
 def visible(db, scope, mid=None):
     """Filter before search, totals and name suggestions. No saved viewing cursor is consulted."""
     rows = db.execute("""SELECT ep,json_extract(info,'$.annotations') FROM media
@@ -26,11 +34,7 @@ def visible(db, scope, mid=None):
         for ref, entry in json.loads(payload).items():
             if scope.at is not None and ep == scope.episode and entry["end"] > scope.at:
                 continue
-            # Later knowledge wins only where it is visible. Within one boundary use the
-            # most recent decision, including an explicit withdrawal.
-            check = max((x for x in reversed(entry.get("checks", [])) if _allowed(scope, x)),
-                        key=lambda x: (x["requires"][0], math.inf if x["requires"][1] is None
-                                       else x["requires"][1]), default=None)
+            check = _latest(entry, scope)
             roles = [x for x in entry.get("characters", []) if _allowed(scope, x) and not x.get("withdrawn")]
             info = {}
             if check and check["state"] != "open":
@@ -73,7 +77,7 @@ def _minimum(scope, visible_from):
     return [value.episode, value.at]
 
 
-def check(db, scope, ref, state, comment="", *, visible_from=None):
+def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None):
     comment = comment.strip()
     if state not in STATES or (state == "correction") != bool(comment):
         raise ValueError("补充时请写明看到或听到的内容。其他选项不需要文字。")
@@ -81,6 +85,12 @@ def check(db, scope, ref, state, comment="", *, visible_from=None):
     def save(entry, *_):
         reviews = entry.setdefault("checks", [])
         mark = {"state": state, "requires": _minimum(scope, visible_from)}
+        if state == "open":
+            current = _latest(entry, scope, mark["requires"] if visible_from else None)
+            if current is None or expected is not None and current != expected:
+                raise ValueError("原核对结果已变化或不在本次范围内，请刷新后再试。")
+            # Undo the original decision at its own boundary, even when viewing farther ahead.
+            mark["requires"] = current["requires"]
         if comment:
             mark["comment"] = comment
         if not reviews or reviews[-1] != mark:

@@ -348,7 +348,8 @@ class LibraryPage(QWidget):
             comment, visible = correction
         try:
             index = self.results.currentRow()
-            user.check(self.db, self.scope, target["ref"], state, comment, visible_from=visible)
+            user.check(self.db, self.scope, target["ref"], state, comment, visible_from=visible,
+                       expected=target.get("user_check"))
             self.refresh_checks()
             if self.checking and not self.suggestions:
                 self.search()

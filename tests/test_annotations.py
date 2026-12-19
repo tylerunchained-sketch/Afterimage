@@ -82,6 +82,22 @@ class AnnotationTests(SyntheticLibrary):
         plan = storage.preview(self.db, "甲")
         self.assertEqual(plan["counts"]["user_checks"], 3)
 
+    def test_withdrawal_uses_the_visible_corrections_own_boundary(self):
+        saved = self.cli("check", self.ref, "correction", "--comment", "早期补充",
+                         "--visible-from", " 1 ", through=" 看完 ")
+        self.assertEqual(saved["requires"], [1, None])
+        for level in ("1", " 2 ", " end "):
+            self.assertIn("早期补充", str(self.cli("get", self.ref, through=level)))
+        self.cli("check", self.ref, "open", through="看完")
+        for level in ("1", "2", "看完"):
+            self.assertNotIn("早期补充", str(self.cli("get", self.ref, through=level)))
+        self.cli("check", self.ref, "correction", "--comment", "晚期补充", through="2")
+        with self.assertRaises(ValueError):
+            user.check(self.db, reader.Scope("甲", 2), self.ref, "open", expected=saved)
+        with self.assertRaises(ValueError):
+            self.cli("check", self.ref, "open", "--visible-from", "2", through="1")
+        self.assertIn("晚期补充", str(self.cli("get", self.ref, through="2")))
+
     def test_label_survives_reanalysis_offline_and_verified_backup(self):
         preview = storage.preview(self.db, "甲")
         user.mark(self.db, self.early, self.ref, "猫", 1., .3, .5)

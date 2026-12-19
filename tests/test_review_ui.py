@@ -111,6 +111,20 @@ class ReviewUI(SyntheticLibrary):
         self.assertNotIn("未动", raw["text"])
         self.assertEqual(raw["user_check"]["comment"], "桌上的物品未动")
 
+    def test_withdraw_at_end_removes_the_earlier_correction_everywhere(self):
+        p = self.page
+        p.through.setText("看完")
+        p.confirm()
+        with patch.object(p, "correction_dialog", return_value=("较早可见的补充", "1")):
+            p.feedback("correction")
+        self.assertIn("较早可见的补充", p.raw.toPlainText())
+        p.feedback("open")
+        self.assertNotIn("较早可见的补充", p.raw.toPlainText())
+        p.through.setText("1")
+        p.confirm()
+        self.assertNotIn("较早可见的补充", p.raw.toPlainText())
+        self.assertTrue(p.suggestions)
+
     def test_refresh_during_input_never_writes_another_record(self):
         p = self.page
         self.record(self.add(ep=2), "blue")
