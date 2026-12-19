@@ -1,124 +1,262 @@
-"""Variable windows. No subtitle text, scene notes or frames enter the sound pass."""
+"""Streaming evidence on the playback clock. No other layer enters the sound pass."""
+from __future__ import annotations
+
 import io
+import math
 import wave
 from dataclasses import dataclass
 
 import av
 import numpy as np
 
-from .media import ffmpeg
+PROFILES = {
+    "standard": {"visual": (7.2, 6, 704), "audio": 6.5},
+    "deep": {"visual": (4.6, 8, 960), "audio": 4.2},
+}
+
+
+def profile(mode, layer, review=False):
+    if layer == "visual":
+        span, frames, width = PROFILES[mode][layer]
+        if review:
+            span, frames, width = span * .48, frames + 1, max(width, 1280)
+        return {"window": span, "frames": frames, "width": width}
+    return {"window": PROFILES[mode]["audio"] * (.55 if review else 1.)}
+
+
+def _seek(movie, start):
+    base = (movie.start_time or 0) / 1e6
+    if start > 1:
+        movie.seek(int((base + start - .8) * 1e6), backward=True)
+    return base
 
 
 @dataclass
 class Sample:
     time: float
-    frame: object
+    frame: av.VideoFrame
     delta: float
+    cut: bool = False
 
 
-def jpeg(frame, width):
-    ratio = frame.width / frame.height
-    w = min(width, frame.width)
-    h = max(2, round(w / ratio))
+def jpeg(frame, width=None):
+    w = min(width or frame.width, frame.width)
+    h = max(2, round(w * frame.height / frame.width))
     out = io.BytesIO()
-    frame.reformat(width=w, height=h, format="rgb24").to_image().save(out, "JPEG", quality=87)
+    frame.reformat(width=w, height=h, format="rgb24").to_image().save(out, "JPEG", quality=90 if width else 97)
     return out.getvalue()
 
 
-def choose(samples, end, count):
-    # Each detected shot gets at least one actual frame, including short reactions.
-    cuts = [i for i, s in enumerate(samples) if i and s.delta >= 28]
+def choose(samples, count):
+    cuts = [i for i, s in enumerate(samples) if i and s.cut]
     edges = [0, *cuts, len(samples)]
-    chosen = set()
-    for a, b in zip(edges, edges[1:]):
-        chosen.add((a + b - 1) // 2)
+    chosen = {(a + b - 1) // 2 for a, b in zip(edges, edges[1:])}
     while len(chosen) < min(count, len(samples)):
         def score(i):
             distance = min(abs(samples[i].time - samples[j].time) for j in chosen)
-            return distance * (1 + min(16, samples[i].delta) / 24)
+            return distance * (1 + min(20, samples[i].delta) / 18)
         chosen.add(max((i for i in range(len(samples)) if i not in chosen), key=score))
     return [samples[i] for i in sorted(chosen)], [samples[i].time for i in cuts]
 
 
-def visual_windows(path, info, cfg, check, boundaries=()):
-    width = int(cfg.get("width", 640))
-    count = max(1, int(cfg.get("frames", 6)))
-    span = float(cfg.get("window", 7.5))
-    duration = info["duration"]
+def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None):
+    """Inspect every frame at low resolution. Bound retained candidates by motion and window length."""
+    width, count, span = cfg["width"], cfg["frames"], cfg["window"]
+    stop = info["duration"] if stop is None else min(info["duration"], stop)
+    stride = min(.18, span / count / 5)
     with av.open(path) as movie:
         stream = movie.streams[info["video"]]
-        stream.thread_type = "AUTO"
-        stream.thread_count = 6
-        base = (movie.start_time or 0) / 1e6
-        previous, last = None, -1.
-        buf = []
-        start = 0.
-        cuts = 0
-        motion = 0.
+        stream.codec_context.thread_type = "AUTO"
+        stream.codec_context.thread_count = 6
+        base = _seek(movie, start)
+        previous = None
+        buf, cuts, motion = [], 0, 0.
+        last = -1.
         for frame in movie.decode(stream):
             if frame.pts is None:
                 continue
-            t = max(0., round(frame.time - base, 6))
-            if t - last < 0.1 or t >= duration:
+            t = round(frame.time - base, 6)
+            if t >= stop:
+                break
+            if t < start or t <= last:
                 continue
             check()
-            thumb = frame.reformat(width=72, height=40, format="gray").to_ndarray().astype(np.int16)
-            delta = float(np.abs(thumb - previous).mean()) if previous is not None else 0.
-            previous, last = thumb, t
+            last = t
+            thumb = frame.reformat(width=80, height=46, format="gray").to_ndarray().astype(np.int16)
+            if previous is None:
+                delta = 0.
+            else:
+                diff = np.abs(thumb - previous)
+                # Local changes help retain a blink, a short gesture or a line of screen text.
+                delta = float(diff.mean() + .12 * diff.reshape(2, 23, 4, 20).mean(axis=(1, 3)).max())
+            previous = thumb
             cut = delta >= 28
             age = t - start
             active = motion / max(1, len(buf))
-            target = span * (0.74 if active > 8 else 1 if active > 2.5 else 1.22)
-            pause = age >= target * .77 and round(t * 5) in boundaries
-            if buf and ((cut and (cuts + 1 >= count or age >= target * .61)) or
-                        ((pause or age >= target) and duration - t > 1.25) or age > span * 1.45):
-                picked, changes = choose(buf, t, count)
-                yield start, t, picked, changes
+            target = span * (.72 if active > 8 else 1 if active > 2.5 else 1.2)
+            pause = age >= target * .76 and round(t * 5) in boundaries
+            if buf and ((cut and (cuts + 1 >= count or age >= target * .60)) or
+                        ((pause or age >= target) and stop - t > .85) or age >= span * 1.42):
+                yield start, t, *choose(buf, count)
                 buf, cuts, motion, start = [], 0, 0., t
+            if buf and not cut and t - buf[-1].time < stride and delta < 6:
+                continue
             if buf:
                 cuts += int(cut)
                 motion += min(25, delta)
-            buf.append(Sample(t, frame, delta if len(buf) else 0))
+            if frame.width > width:
+                frame = frame.reformat(width=width, height=max(2, round(frame.height * width / frame.width)),
+                                       format="yuv420p")
+            buf.append(Sample(t, frame, delta, cut))
         if not buf:
-            raise ValueError("视频没有带时间的有效帧")
-        if duration - last > max(3, span):
+            raise ValueError("所选时间内未读到带时间的画面")
+        if stop - last > max(2., span * .6):
             raise ValueError(f"视频在 {last:.2f}s 提前结束，请检查音画时长")
-        picked, changes = choose(buf, duration, count)
-        yield start, duration, picked, changes
+        yield start, stop, *choose(buf, count)
 
 
-def audio_windows(path, track, cfg, check):
-    # Align delayed streams with playback time. Keep the channels separate until
-    # after zero detection so that opposite-phase sound isn't reported as silence.
+def original_frame(path, info, at):
+    """Return the displayed frame at or immediately before 'at', never a future frame."""
+    with av.open(path) as movie:
+        stream = movie.streams[info["video"]]
+        base = _seek(movie, at)
+        found = None
+        for frame in movie.decode(stream):
+            if frame.pts is None:
+                continue
+            t = round(frame.time - base, 6)
+            if t > at:
+                break
+            found = t, frame
+        if found is None:
+            raise ValueError("此时还没有可见画面")
+        return found[0], jpeg(found[1])
+
+
+def wav(samples, rate):
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setparams((1 if samples.ndim == 1 else samples.shape[1], 2, rate, 0, "NONE", ""))
+        w.writeframes(np.clip(np.rint(samples * 32768), -32768, 32767).astype("<i2").tobytes())
+    return out.getvalue()
+
+
+def _pcm(path, track, rate, start, stop, check):
+    """Yield small planar-decoded blocks and explicit timestamp gaps. Never collect a whole film."""
+    if track is None:
+        raise ValueError("原片缺少音轨")
+    cursor = math.ceil(start * rate - 1e-6)
+    limit = math.floor(stop * rate + 1e-6) if stop is not None else None
+    with av.open(path) as movie:
+        stream = movie.streams[int(track)]
+        base = _seek(movie, start)
+        converter = av.AudioResampler(format="fltp", rate=rate)
+
+        def chunks():
+            for frame in movie.decode(stream):
+                check()
+                yield from converter.resample(frame)
+            yield from converter.resample(None)
+
+        received = False
+        for block in chunks():
+            if block.pts is None:
+                raise ValueError("声音缺少时间信息")
+            pos = round((block.time - base) * rate)
+            # Matroska timestamps frequently have only millisecond precision.
+            if received and abs(pos - cursor) <= rate * .0025:
+                pos = cursor
+            if pos + block.samples <= cursor:
+                continue
+            if limit is not None and cursor >= limit:
+                return
+            if pos > cursor:
+                end = pos if limit is None else min(pos, limit)
+                yield cursor, end, None
+                cursor = end
+            begin = max(0, cursor - pos)
+            end = block.samples if limit is None else min(block.samples, limit - pos)
+            if end > begin:
+                yield cursor, pos + end, block.to_ndarray().T[begin:end]
+                cursor = pos + end
+                received = True
+            if limit is not None and cursor >= limit:
+                return
+
+
+def _clip(samples, rate):
+    peak = float(np.max(np.abs(samples)))
+    if not peak:
+        return None, {"zero": True}
+    mono = samples.mean(axis=1)
+    gain = 1.
+    fallback = float(np.max(np.abs(mono))) < peak * .02
+    if fallback:
+        mono = samples[:, np.argmax(np.sum(samples ** 2, axis=0))]
+    highest = float(np.max(np.abs(mono)))
+    if highest < .002:
+        gain = .08 / highest
+        mono = mono * gain
+    return wav(mono, rate), {"peak": peak, "gain": gain, "single_channel": fallback}
+
+
+def audio_windows(path, track, cfg, check, *, start=0., stop=None):
     rate = 16000
-    target = max(2., float(cfg.get("window", 6.5)))
-    raw = ffmpeg("-i", path, "-map", f"0:{track}", "-af",
-                 "aresample=16000:async=1:first_pts=0", "-ac", "2", "-f", "f32le", "pipe:1", timeout=600)
-    stereo = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
-    if not len(stereo):
-        raise ValueError("未解码到音频样本")
+    target = max(1.8, float(cfg["window"]))
     unit = rate // 20
-    start = 0
-    while start < len(stereo):
-        check()
-        end = len(stereo)
-        if (end - start) / rate > target + 1.6:
-            lo = start + round((target - 1.4) * rate)
-            block = stereo[lo:lo + unit * 56].reshape(-1, unit, 2)
-            power = np.sqrt(np.mean(block * block, axis=(1, 2)))
-            cost = power / max(1.e-9, float(power.mean())) + np.abs(np.arange(len(power)) - 28) / 65
-            end = lo + int(np.argmin(cost)) * unit + unit // 2
-        clip = stereo[start:end]
-        if not clip.any():
-            data = None
+    size = round(target * rate)
+    margin = min(28, int(target * 6))
+    pending = []
+    length = 0
+    cursor = None
+
+    def drain(final):
+        nonlocal length, cursor, pending
+        while length and (final or length >= size + (margin + 2) * unit):
+            data = np.concatenate(pending, axis=0)
+            end = length
+            if length >= size + (margin + 2) * unit:
+                lo = size - margin * unit
+                blocks = data[lo:lo + unit * 2 * margin].reshape(-1, unit, data.shape[1])
+                power = np.sqrt(np.mean(blocks * blocks, axis=(1, 2)))
+                cost = power / max(1.e-12, float(power.mean())) + np.abs(np.arange(len(power)) - margin) / 65
+                end = lo + int(np.argmin(cost)) * unit + unit // 2
+            yield cursor / rate, (cursor + end) / rate, *_clip(data[:end], rate)
+            length -= end
+            cursor += end
+            pending = [data[end:]] if length else []
+
+    for a, b, data in _pcm(path, track, rate, start, stop, check):
+        if data is None:
+            yield from drain(True)
+            yield a / rate, b / rate, None, {"gap": True}
+            cursor = b
+            continue
+        if not length:
+            cursor = a
+        pending.append(data)
+        length += len(data)
+        yield from drain(False)
+    if cursor is None:
+        raise ValueError("未解码到音频样本")
+    yield from drain(True)
+
+
+def original_audio(path, track, start, end):
+    """Decode just the requested span for playback. No temporary WAV or audio cache."""
+    rate = 48000
+    output = []
+    audible_track = False
+    for a, b, data in _pcm(path, track, rate, start, end, lambda: None):
+        if data is None:
+            output.append(np.zeros((b - a, 2), np.float32))
         else:
-            mono = clip.mean(axis=1)
-            if not mono.any():
-                mono = clip[:, 0]
-            out = io.BytesIO()
-            with wave.open(out, "wb") as w:
-                w.setparams((1, 2, rate, 0, "NONE", ""))
-                w.writeframes(np.clip(np.rint(mono * 32768), -32768, 32767).astype("<i2").tobytes())
-            data = out.getvalue()
-        yield start / rate, end / rate, data
-        start = end
+            audible_track = True
+            if data.shape[1] == 1:
+                data = data.repeat(2, axis=1)
+            elif data.shape[1] > 2:
+                data = .6 * data[:, :2] + .4 * data[:, 2:].mean(axis=1, keepdims=True)
+            output.append(data)
+    if not audible_track:
+        raise ValueError("这一段没有可读取的声音样本")
+    return wav(np.concatenate(output), rate)

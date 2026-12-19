@@ -1,4 +1,4 @@
-"""Small on-disk catalogue. Only the worker writes observations."""
+"""Local catalogue. Short SQLite transactions serialize edits, a single worker writes evidence."""
 from __future__ import annotations
 
 import hashlib
@@ -6,70 +6,127 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 HOME = Path(os.environ.get("AFTERIMAGE_HOME") or
-            Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Afterimage")
-CONFIG = HOME / "models.json"
+            Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Afterimage").resolve()
 LAYERS = ("subtitles", "visual", "audio")
+MODES = ("standard", "deep")
+ASR = ["@asr"]
+SKIP = ["@missing"]
+LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
+          "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
+          "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
+          "paused": "已暂停", "stopped": "已停止", "idle": "空闲"}
 
 
 def pack(obj):
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def key(*items):
     return hashlib.sha256(pack(items).encode()).hexdigest()[:24]
 
 
-def signature(source):
-    p = Path(source)
-    s = p.stat()
-    return [str(p.resolve()), s.st_size, s.st_mtime_ns]
+def stamp(value):
+    m, s = divmod(round(float(value) * 1000), 60000)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s / 1000:06.3f}"
 
 
-def settings():
-    return json.loads(CONFIG.read_text("utf-8-sig")) if CONFIG.exists() else {}
+def seconds(value):
+    parts = str(value).strip().replace(",", ".").split(":")
+    if not 1 <= len(parts) <= 3 or any(not part.isdigit() for part in parts[:-1]):
+        raise ValueError("请输入秒数或时:分:秒")
+    result = 0.0
+    for i, part in enumerate(parts):
+        v = float(part)
+        if v < 0 or (i and v >= 60):
+            raise ValueError("时间范围无效")
+        result = result * 60 + v
+    if not 0 <= result < float("inf"):
+        raise ValueError("时间必须是非负数")
+    return result
+
+
+def signature(path):
+    s = Path(path).stat()
+    return pack([s.st_size, s.st_mtime_ns])
+
+
+def digest(path, check=lambda: None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(4 << 20):
+            check()
+            h.update(block)
+    return h.hexdigest()
 
 
 def connect(home=HOME, *, readonly=False):
-    path = home / "library.sqlite3"
+    path = Path(home).resolve() / "catalog.sqlite3"
     if readonly:
+        if not path.exists():
+            raise FileNotFoundError("尚未建立资料库，请先导入影片")
         db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=8, isolation_level=None)
     else:
-        home.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(path, timeout=8, isolation_level=None)
     db.row_factory = sqlite3.Row
-    if not readonly:
+    db.execute("PRAGMA foreign_keys=ON")
+    if not readonly and not db.execute("PRAGMA user_version").fetchone()[0]:
         db.executescript("""
-        PRAGMA foreign_keys=ON;
+        PRAGMA journal_mode=WAL;
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS media (
             id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            title TEXT NOT NULL, ep INTEGER NOT NULL, track TEXT, subs TEXT NOT NULL,
-            info TEXT NOT NULL, duration REAL DEFAULT 0, pos INTEGER, urgent INTEGER DEFAULT 0
+            title TEXT NOT NULL, ep INTEGER NOT NULL, mode TEXT NOT NULL, track TEXT,
+            subs TEXT NOT NULL, info TEXT NOT NULL, duration REAL NOT NULL,
+            stat TEXT NOT NULL, sha TEXT, pos INTEGER, urgent INTEGER DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS tasks (
-            media INTEGER REFERENCES media(id), layer TEXT, state TEXT DEFAULT 'pending',
-            done INTEGER DEFAULT 0, total INTEGER DEFAULT 0, elapsed REAL DEFAULT 0,
-            version TEXT, error TEXT DEFAULT '', PRIMARY KEY(media,layer)
+        CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY, media INTEGER NOT NULL REFERENCES media(id), layer TEXT NOT NULL,
+            parent TEXT, lo REAL, hi REAL, reason TEXT, revision INTEGER DEFAULT 0,
+            state TEXT NOT NULL, version TEXT, done INTEGER DEFAULT 0, cursor REAL DEFAULT 0,
+            elapsed REAL DEFAULT 0, error TEXT DEFAULT ''
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS primary_job ON jobs(media,layer) WHERE parent IS NULL;
+        CREATE INDEX IF NOT EXISTS schedule ON jobs(state,media);
         CREATE TABLE IF NOT EXISTS runs (
-            version TEXT PRIMARY KEY, media INTEGER, layer TEXT, source TEXT,
-            provenance TEXT, created REAL
+            version TEXT PRIMARY KEY, media INTEGER NOT NULL REFERENCES media(id), layer TEXT,
+            source TEXT, provenance TEXT, created REAL, parent TEXT, lo REAL, hi REAL, reason TEXT,
+            complete INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS notes (
-            version TEXT, n INTEGER, start REAL, end REAL, summary TEXT,
-            detail TEXT, PRIMARY KEY(version,n)
+            version TEXT REFERENCES runs(version), n INTEGER, start REAL, end REAL,
+            brief TEXT, body TEXT, PRIMARY KEY(version,n), CHECK(end>start)
         );
         CREATE INDEX IF NOT EXISTS timeline ON notes(version,start,end);
-        CREATE TABLE IF NOT EXISTS corrections (
-            version TEXT, n INTEGER, stamp REAL, body TEXT, author TEXT, PRIMARY KEY(version,n,stamp)
+        CREATE TABLE IF NOT EXISTS frames (
+            version TEXT, n INTEGER, at REAL, file TEXT,
+            PRIMARY KEY(version,n,at), FOREIGN KEY(version,n) REFERENCES notes(version,n)
         );
         CREATE TABLE IF NOT EXISTS control (name TEXT PRIMARY KEY, value TEXT);
-        CREATE VIEW IF NOT EXISTS current_notes AS
-            SELECT t.media,t.layer,n.* FROM tasks t JOIN notes n USING(version);
+        PRAGMA user_version=1;
+        COMMIT;
         """)
     return db
+
+
+def home_of(db):
+    return Path(db.execute("PRAGMA database_list").fetchone()["file"]).parent
+
+
+@contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def get(db, name, default=""):
@@ -81,83 +138,231 @@ def put(db, name, value):
     db.execute("INSERT OR REPLACE INTO control VALUES(?,?)", (name, str(value)))
 
 
-def task(db, media, layer, **fields):
-    db.execute("UPDATE tasks SET " + ",".join(f"{k}=?" for k in fields)
-               + " WHERE media=? AND layer=?", (*fields.values(), media, layer))
+def medium(db, mid):
+    row = db.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
+    if not row:
+        raise ValueError("资料库中没有这一项")
+    return dict(row)
 
 
-def enqueue(db, path, title, ep, track=None, subs=None, info=None):
-    path = str(Path(path).resolve())
-    db.execute("BEGIN IMMEDIATE")
-    try:
+def _state(layer, track, subs):
+    if layer == "audio" and track is None or layer == "subtitles" and subs == SKIP:
+        return "missing"
+    if layer == "subtitles" and not subs:
+        return "blocked"
+    return "pending"
+
+
+def _validate(title, ep, mode, track, subs, info):
+    if not title.strip() or not isinstance(ep, int) or ep < 0 or mode not in MODES:
+        raise ValueError("请填写作品名、非负集数并选择标准或深度")
+    if track is not None and track not in info["audio"]:
+        raise ValueError("所选音轨不存在")
+    if track is None and subs == ASR:
+        raise ValueError("没有可供听写的音轨，请补选字幕或标为缺失")
+    if subs not in (ASR, SKIP):
+        for source in subs:
+            if source.startswith("#"):
+                if source not in info["subtitles"]:
+                    raise ValueError("所选内嵌字幕不存在")
+            elif not Path(source).is_file():
+                raise ValueError(f"找不到字幕 {source}")
+
+
+def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"):
+    path = str(Path(path).resolve(strict=True))
+    track = info["track"] if track is None else str(track)
+    subs = list(dict.fromkeys(info["subs"] if subs is None else subs))
+    _validate(title, ep, mode, track, subs, info)
+    stat = signature(path)
+    with transaction(db):
         row = db.execute("SELECT * FROM media WHERE path=?", (path,)).fetchone()
-        if not row:
-            cur = db.execute("""INSERT INTO media(path,title,ep,track,subs,info,pos)
-                VALUES(?,?,?,?,?,?,(SELECT coalesce(max(pos),0)+1 FROM media))""",
-                             (path, title, ep, track, pack(subs or []), pack(info or {})))
-            mid = cur.lastrowid
-            db.executemany("INSERT INTO tasks(media,layer) VALUES(?,?)",
-                           [(mid, layer) for layer in LAYERS])
-        else:
-            mid = row["id"]
+        if row:
+            if row["stat"] != stat:
+                raise ValueError("同名文件已变化，请先核实并重连原片")
             if row["pos"] is None:
-                db.execute("UPDATE media SET pos=(SELECT coalesce(max(pos),0)+1 FROM media) WHERE id=?", (mid,))
-                db.execute("UPDATE tasks SET state='pending',error='' WHERE media=? AND state!='done'", (mid,))
-        db.commit()
-        return mid
-    except BaseException:
-        db.rollback()
-        raise
+                db.execute("UPDATE media SET pos=(SELECT coalesce(max(pos),0)+1 FROM media) WHERE id=?",
+                           (row["id"],))
+            return row["id"]
+        mid = db.execute("""INSERT INTO media(path,title,ep,mode,track,subs,info,duration,stat,pos)
+            VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(pos),0)+1 FROM media))""",
+            (path, title.strip(), ep, mode, track, pack(subs), pack(info), info["duration"], stat)).lastrowid
+        db.executemany("INSERT INTO jobs(media,layer,state) VALUES(?,?,?)",
+                       [(mid, layer, _state(layer, track, subs)) for layer in LAYERS])
+    return mid
 
 
-def reset(db, mid, layer=None, force=False):
-    """A rerun keeps old evidence and annotations, including partial runs."""
-    for name in (layer,) if layer else LAYERS:
-        if force:
-            put(db, f"revision:{mid}:{name}", time.time_ns())
-        task(db, mid, name, state="pending", done=0, total=0, elapsed=0, version=None, error="")
+def _reset(db, row, layers, force):
+    # The run and all of its records stay accessible, even for an interrupted revision.
+    for layer in layers:
+        if layer not in LAYERS:
+            raise ValueError("未知分析层")
+        state = _state(layer, row["track"], json.loads(row["subs"]))
+        db.execute("""UPDATE jobs SET state=?,done=0,cursor=0,elapsed=0,version=NULL,
+                   revision=revision+?,error='' WHERE media=? AND layer=? AND parent IS NULL""",
+                   (state, int(force), row["id"], layer))
+
+
+def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None):
+    with transaction(db):
+        row = medium(db, mid)
+        new = {**row, **{k: v for k, v in dict(title=title, ep=ep, mode=mode, track=track).items()
+                         if v is not None}}
+        new["title"] = new["title"].strip()
+        if subs is not None:
+            new["subs"] = pack(list(dict.fromkeys(subs)))
+        # Renaming an offline film must not require any of its old sidecars.
+        selected = json.loads(new["subs"])
+        _validate(new["title"], new["ep"], new["mode"], new["track"],
+                  selected if subs is not None or selected == ASR else [], json.loads(row["info"]))
+        layers = set()
+        if row["mode"] != new["mode"]:
+            layers.update(("visual", "audio"))
+        if row["track"] != new["track"]:
+            layers.add("audio")
+        if row["subs"] != new["subs"] or new["subs"] == pack(ASR) and "audio" in layers:
+            layers.add("subtitles")
+        db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs
+                      WHERE id=:id""", new)
+        _reset(db, new, layers, False)
+
+
+def reset(db, mid, layer=None, *, force=True):
+    with transaction(db):
+        _reset(db, medium(db, mid), (layer,) if layer else LAYERS, force)
+
+
+def retry(db, mid=None):
+    with transaction(db):
+        return db.execute("""UPDATE jobs SET state='pending',error='' WHERE state='failed'
+            AND (? IS NULL OR media=?)""", (mid, mid)).rowcount
+
+
+def rearrange(db, mid, action, position=None):
+    with transaction(db):
+        medium(db, mid)
+        if action in ("first", "normal"):
+            db.execute("UPDATE media SET urgent=? WHERE id=?", (int(action == "first"), mid))
+        elif action == "archive":
+            db.execute("UPDATE media SET pos=NULL,urgent=0 WHERE id=?", (mid,))
+        elif action == "move":
+            ids = [r[0] for r in db.execute("SELECT id FROM media WHERE pos IS NOT NULL AND id!=? ORDER BY pos,id",
+                                             (mid,))]
+            ids.insert(max(0, position - 1), mid)
+            db.executemany("UPDATE media SET pos=? WHERE id=?", enumerate(ids, 1))
+        else:
+            raise ValueError("未知队列操作")
+
+
+def relink(db, mid, path, check=lambda: None):
+    row = medium(db, mid)
+    path = str(Path(path).resolve(strict=True))
+    before = signature(path)
+    expected = row["sha"] or digest(row["path"], check)
+    if digest(path, check) != expected or signature(path) != before:
+        raise ValueError("内容与原片不同，未改变关联。不同剪辑请单独导入。")
+    with transaction(db):
+        if medium(db, mid)["path"] != row["path"]:
+            raise ValueError("关联已被修改，请刷新")
+        db.execute("UPDATE media SET path=?,stat=?,sha=? WHERE id=?", (path, before, expected, mid))
+
+
+def schedule_review(db, mid, layer, lo, hi, reason="manual", *, parent=None):
+    if layer not in ("visual", "audio"):
+        raise ValueError("可复核画面或声音")
+    with transaction(db):
+        row = medium(db, mid)
+        if not 0 <= lo < hi <= row["duration"]:
+            raise ValueError("复核时间不在影片范围内")
+        if not parent:
+            parent = db.execute("SELECT version FROM jobs WHERE media=? AND layer=? AND parent IS NULL",
+                                (mid, layer)).fetchone()[0]
+        if not db.execute("""SELECT 1 FROM runs r JOIN notes n USING(version) WHERE version=?
+                AND media=? AND layer=? AND parent IS NULL AND n.end>? AND n.start<?""",
+                (parent, mid, layer, lo, hi)).fetchone():
+            raise ValueError("请先完成这一段的首次观察")
+        previous = db.execute("SELECT id FROM jobs WHERE parent=? AND lo=? AND hi=? AND reason=? AND state IN ('pending','running')",
+                              (parent, lo, hi, reason)).fetchone()
+        if previous:
+            return previous[0]
+        return db.execute("""INSERT INTO jobs(media,layer,parent,lo,hi,reason,state,cursor)
+            VALUES(?,?,?,?,?,?,'pending',?)""", (mid, layer, parent, lo, hi, reason, lo)).lastrowid
 
 
 def next_task(db):
-    return db.execute("""
-        SELECT m.*, t.layer FROM media m JOIN tasks t ON m.id=t.media
-        WHERE m.pos IS NOT NULL AND t.state='pending'
+    # Priority episodes finish all layers first. Otherwise amortize model loads over a season.
+    return db.execute("""SELECT m.*,j.id AS job,j.layer,j.parent,j.lo,j.hi,j.reason,j.revision,j.version
+        FROM media m JOIN jobs j ON m.id=j.media
+        WHERE m.pos IS NOT NULL AND j.state='pending'
+          AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.media=m.id AND b.state='blocked')
+          AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.media=m.id AND p.version=j.parent))
         ORDER BY m.urgent DESC, CASE WHEN m.urgent THEN m.pos ELSE 0 END,
-            CASE WHEN t.layer='subtitles' AND m.subs='["@asr"]' THEN 3
-                WHEN t.layer='subtitles' THEN 0 WHEN t.layer='visual' THEN 1 ELSE 2 END,
-            m.pos,m.id LIMIT 1
-    """).fetchone()
+            CASE WHEN j.layer='subtitles' AND m.subs='["@asr"]' THEN 3
+                 WHEN j.layer='subtitles' THEN 0 WHEN j.layer='visual' THEN 1 ELSE 2 END,
+            m.pos,j.id LIMIT 1""").fetchone()
+
+
+def claim(db):
+    with transaction(db):
+        if get(db, "intent") != "run":
+            return None
+        row = next_task(db)
+        if not row:
+            put(db, "intent", "idle")
+            return None
+        db.execute("UPDATE jobs SET state='running',error='' WHERE id=?", (row["job"],))
+        return dict(row)
+
+
+def active(db, item):
+    return db.execute("""SELECT 1 FROM jobs j JOIN media m ON m.id=j.media
+        WHERE j.id=? AND j.state='running' AND j.revision=? AND m.pos IS NOT NULL AND m.path=?
+        AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent))""",
+        (item["job"], item["revision"], item["path"])).fetchone() is not None
+
+
+class Interrupted(Exception):
+    """Current work was paused, superseded, or removed from the queue."""
 
 
 def begin_run(db, item, provenance):
-    mid, layer = item["id"], item["layer"]
-    source = signature(item["path"])
-    version = key(mid, layer, source, provenance, get(db, f"revision:{mid}:{layer}"))
-    db.execute("INSERT OR IGNORE INTO runs VALUES(?,?,?,?,?,?)",
-               (version, mid, layer, pack(source), pack(provenance), time.time()))
-    previous = {r[0] for r in db.execute("SELECT n FROM notes WHERE version=?", (version,))}
-    task(db, mid, layer, version=version, done=len(previous), state="running", error="")
-    return version, previous
+    source = item["sha"]
+    version = key(item["job"], item["revision"], source, provenance)
+    with transaction(db):
+        if not active(db, item):
+            raise Interrupted
+        db.execute("""INSERT OR IGNORE INTO runs(version,media,layer,source,provenance,created,parent,lo,hi,reason)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   (version, item["id"], item["layer"], source, pack(provenance), time.time(),
+                    item["parent"], item["lo"], item["hi"], item["reason"]))
+        count, last = db.execute("SELECT count(*),max(end) FROM notes WHERE version=?", (version,)).fetchone()
+        cursor = last or item["lo"] or 0.0
+        db.execute("""UPDATE jobs SET done=?,cursor=?,elapsed=CASE WHEN version=? THEN elapsed ELSE 0 END,
+                      version=? WHERE id=?""", (count, cursor, version, version, item["job"]))
+    item["version"] = version
+    return count, cursor
 
 
-def record(db, version, n, start, end, summary, **detail):
-    if end <= start:
-        raise ValueError(f"无效的时间范围 {start}–{end}")
+def record(db, item, n, start, end, brief, body, elapsed=0, frames=(), review=None):
+    if not active(db, item):
+        raise Interrupted
+    version = item["version"]
     db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
-               (version, n, round(start, 6), round(end, 6), summary, pack(detail)))
+               (version, n, start, end, brief, pack(body)))
+    db.executemany("INSERT INTO frames VALUES(?,?,?,?)", ((version, n, t, f) for t, f in frames))
+    db.execute("UPDATE jobs SET done=done+1,cursor=max(cursor,?),elapsed=elapsed+? WHERE id=?",
+               (end, elapsed, item["job"]))
+    if review:
+        db.execute("""INSERT INTO jobs(media,layer,parent,lo,hi,reason,state,cursor)
+                      VALUES(?,?,?,?,?,?,'pending',?)""",
+                   (item["id"], item["layer"], version, start, end, review, start))
 
 
-def stamp(seconds):
-    m, s = divmod(round(float(seconds) * 1000), 60000)
-    h, m = divmod(m, 60)
-    return f"{h:02d}:{m:02d}:{s / 1000:06.3f}"
-
-
-def seconds(value):
-    parts = str(value).strip().replace(",", ".").split(":")
-    result = 0.0
-    for part in parts:
-        result = result * 60 + float(part)
-    if not 0 <= result < float("inf"):
-        raise ValueError("时间必须是非负数")
-    return result
+def finish(db, item, state, error=""):
+    with transaction(db):
+        if not active(db, item):
+            state = "pending"
+        if state == "done":
+            db.execute("UPDATE runs SET complete=1 WHERE version=?", (item["version"],))
+        db.execute("UPDATE jobs SET state=?,error=? WHERE id=? AND state='running'",
+                   (state, error, item["job"]))
