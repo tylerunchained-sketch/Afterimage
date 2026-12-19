@@ -70,11 +70,14 @@ def _append(db, scope, ref, update):
         return result
 
 
-def _minimum(scope, visible_from):
+def visibility(scope, visible_from):
     # The imported episodes may only be a small subset of the work. A missing last episode
     # must never turn a name revealed in the finale into an episode-one fact.
     value = type(scope).parse(scope.title, visible_from) if visible_from else scope
-    return [value.episode, value.at]
+    required = [value.episode, value.at]
+    if not _allowed(scope, {"requires": required}):
+        raise ValueError("最早可见时间超出了“本次看到”。请留空或填写已看范围内的进度。")
+    return required
 
 
 def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None):
@@ -84,11 +87,13 @@ def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None
 
     def save(entry, *_):
         reviews = entry.setdefault("checks", [])
-        mark = {"state": state, "requires": _minimum(scope, visible_from)}
+        mark = {"state": state, "requires": visibility(scope, visible_from)}
         if state == "open":
             current = _latest(entry, scope, mark["requires"] if visible_from else None)
             if current is None or expected is not None and current != expected:
                 raise ValueError("原核对结果已变化或不在本次范围内，请刷新后再试。")
+            if current["state"] == "open":
+                return current
             # Undo the original decision at its own boundary, even when viewing farther ahead.
             mark["requires"] = current["requires"]
         if comment:
@@ -110,7 +115,7 @@ def mark(db, scope, ref, name, at, x, y, *, visible_from=None):
                 "SELECT 1 FROM frames WHERE version=? AND n=? AND at=?", (version, n, at)).fetchone():
             raise ValueError("只能标记这条画面观察所用的关键帧")
         roles = entry.setdefault("characters", [])
-        role = {"name": name, "at": at, "x": x, "y": y, "requires": _minimum(scope, visible_from)}
+        role = {"name": name, "at": at, "x": x, "y": y, "requires": visibility(scope, visible_from)}
         for existing in roles:
             if not existing.get("withdrawn") and all(existing[k] == v for k, v in role.items()):
                 return existing

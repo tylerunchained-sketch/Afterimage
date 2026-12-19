@@ -10,7 +10,7 @@ from .ui import box, button, combo, error, label, panel
 def visibility_field(scope):
     field = QLineEdit()
     field.setPlaceholderText(scope.description())
-    field.setToolTip("留空沿用本次观看范围。填 3 表示看完第 3 集可见，填 3@12:30 表示第 3 集看到 12 分 30 秒可见。")
+    field.setToolTip("留空沿用本次观看范围。可填写更早的进度，如 3 表示看完第 3 集，3@12:30 表示第 3 集看到 12 分 30 秒。")
     field.setMaximumWidth(205)
     return field
 
@@ -109,7 +109,7 @@ class Characters(QDialog):
             self.visible_from = visibility_field(self.scope)
             controls = box(box(label("角色名"), self.name, button("保存标记", self.save, "primary")),
                            box(label("名字最早可见"), self.visible_from,
-                               label("可改填集数或集数@时间", "small"), None), vertical=True)
+                               label("可填写更早的集数或集数@时间", "small"), None), vertical=True)
             title = "点击图中的人物、动物或其他角色"
         else:
             title = "当前范围内的角色参考图"

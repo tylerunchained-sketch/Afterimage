@@ -2,9 +2,9 @@ import os
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QPlainTextEdit, QPushButton
 
 from afterimage import annotations as user, characters, desktop, library as lib, reader, ui
 from .test_storage import SyntheticLibrary
@@ -110,6 +110,31 @@ class ReviewUI(SyntheticLibrary):
         self.assertNotIn("未动", raw["evidence"]["raw"])
         self.assertNotIn("未动", raw["text"])
         self.assertEqual(raw["user_check"]["comment"], "桌上的物品未动")
+
+    def test_future_visibility_keeps_the_correction_open_for_editing(self):
+        p = self.page
+        kept = []
+
+        def fill_dialog():
+            dlg = QApplication.activeModalWidget()
+            QTimer.singleShot(0, dlg, dlg.reject)  # Don't hang the suite if the dialog changes.
+            text = dlg.findChild(QPlainTextEdit)
+            when = dlg.findChild(QLineEdit)
+            save = next(b for b in dlg.findChildren(QPushButton) if b.text() == "保存补充")
+            text.setPlainText("确认后的文字")
+            when.setText("2")
+            save.click()
+            kept.append((dlg.isVisible(), text.toPlainText()))
+            when.clear()
+            save.click()
+
+        with patch("afterimage.viewer.error") as warning:
+            QTimer.singleShot(0, fill_dialog)
+            p.feedback("correction")
+        warning.assert_called_once()
+        self.assertEqual(kept, [(True, "确认后的文字")])
+        self.assertEqual(p.selected["user_check"]["requires"], [1, None])
+        self.assertIn("确认后的文字", p.raw.toPlainText())
 
     def test_withdraw_at_end_removes_the_earlier_correction_everywhere(self):
         p = self.page

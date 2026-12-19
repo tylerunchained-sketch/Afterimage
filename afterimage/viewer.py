@@ -310,24 +310,24 @@ class LibraryPage(QWidget):
             self.load(0)
 
     def correction_dialog(self):
+        scope = self.scope
         dialog = QDialog(self)
         dialog.setWindowTitle("补充或纠错")
         text = QPlainTextEdit()
         text.setPlaceholderText("写下你能确认的内容。原始观察会保留。")
-        visible = visibility_field(self.scope)
+        visible = visibility_field(scope)
         def accept():
             if not text.toPlainText().strip():
                 text.setFocus()
                 return
             try:
-                if visible.text().strip():
-                    reader.Scope.parse(self.work.currentText(), visible.text().strip())
+                user.visibility(scope, visible.text().strip())
                 dialog.accept()
             except ValueError as exc:
                 error(dialog, exc)
                 visible.setFocus()
         layout = box(text, box(label("这条补充最早可见"), visible, None),
-                     label("留空按本次观看范围。可填 3 表示看完第 3 集，或填 3@12:30。", "muted", True),
+                     label("留空按本次观看范围。也可填更早的进度，如 3 或 3@12:30。", "muted", True),
                      box(None, button("取消", dialog.reject), button("保存补充", accept, "primary")), vertical=True)
         layout.setContentsMargins(18, 18, 18, 18)
         dialog.setLayout(layout)

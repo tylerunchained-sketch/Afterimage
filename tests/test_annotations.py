@@ -98,6 +98,29 @@ class AnnotationTests(SyntheticLibrary):
             self.cli("check", self.ref, "open", "--visible-from", "2", through="1")
         self.assertIn("晚期补充", str(self.cli("get", self.ref, through="2")))
 
+    def test_cannot_write_into_a_later_viewing_range(self):
+        self.cli("check", self.ref, "correction", "--comment", "后期信息", through="2@5")
+        before = storage.preview(self.db, "甲")["preview_id"]
+        for level, future in (("1", "2@5"), ("2@4.999", "2@5"), ("2@5", "2"), ("2", "看完")):
+            with self.assertRaisesRegex(ValueError, "本次看到"):
+                self.cli("check", self.ref, "seen", "--visible-from", future, through=level)
+            with self.assertRaisesRegex(ValueError, "本次看到"):
+                self.cli("mark", self.ref, "--name", "晚期名字", "--at", "1", "--point", ".2", ".4",
+                         "--visible-from", future, through=level)
+        self.assertEqual(before, storage.preview(self.db, "甲")["preview_id"])
+        self.assertIn("后期信息", str(self.cli("get", self.ref, through="2")))
+        self.cli("check", self.ref, "unclear", "--visible-from", "2@5", through="2@5")
+        self.assertIn("unclear", str(self.cli("get", self.ref, through="2")))
+
+    def test_repeat_undo_after_an_earlier_edit_preserves_history(self):
+        self.cli("check", self.ref, "seen", through="2")
+        undo = self.cli("check", self.ref, "open", through="2")
+        self.cli("check", self.ref, "correction", "--comment", "第一集的补充", through="1")
+        before = storage.preview(self.db, "甲")
+        self.assertEqual(undo, self.cli("check", self.ref, "open", through="看完"))
+        self.assertEqual(before["preview_id"], storage.preview(self.db, "甲")["preview_id"])
+        self.assertIn("第一集的补充", str(self.cli("get", self.ref, through="1")))
+
     def test_label_survives_reanalysis_offline_and_verified_backup(self):
         preview = storage.preview(self.db, "甲")
         user.mark(self.db, self.early, self.ref, "猫", 1., .3, .5)
