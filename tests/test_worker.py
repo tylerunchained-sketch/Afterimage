@@ -114,6 +114,9 @@ class WorkerTests(FilmCase):
         self.wait_for(lambda: self.db.execute("SELECT count(*) FROM notes").fetchone()[0] > 0)
         process.kill()
         process.wait(5)
+        # On Windows the process handle can signal just before both file locks disappear.
+        # Verify the locks actually clear, then check the persisted interruption separately.
+        self.wait_for(lambda: not runtime.busy(self.home) and not runtime.busy(self.home, "engine"), limit=2)
         self.assertTrue(worker.status(self.db)["interrupted"])
         old = tuple(self.db.execute("SELECT * FROM notes WHERE n=0").fetchone())
         result = worker.start(self.db, foreground=True)
