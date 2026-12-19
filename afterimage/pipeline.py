@@ -1,0 +1,228 @@
+"""Independent observations. The same code serves small probes and durable work."""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import re
+import time
+from pathlib import Path
+
+from . import library as lib, media, models, sampling
+
+REVISION = 1
+
+
+def kind_for(item):
+    if item["layer"] == "subtitles" and json.loads(item["subs"]) == lib.ASR:
+        return "asr"
+    return item["layer"]
+
+
+def resolve(cfg, kind):
+    spec = cfg.get(kind) or (cfg.get("audio") if kind == "asr" else None)
+    if not spec:
+        raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
+    return spec
+
+
+def _subtitles(db, item, check):
+    sources = json.loads(item["subs"])
+    cues, errors, hashes = [], [], []
+    for i, source in enumerate(sources, 1):
+        try:
+            check()
+            if source.startswith("#"):
+                fingerprint = source
+            else:
+                fingerprint = lib.digest(source, check)
+            lines = media.read_subs(item["path"], source, check)
+            hashes.append((i, fingerprint))
+            cues.extend((a, b, i, text, style, raw) for a, b, text, style, raw in lines)
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append(f"字幕 {i} · {exc}")
+    if not cues:
+        raise ValueError(" / ".join(errors) or "未读到字幕")
+    cues.sort(key=lambda v: v[:3])
+    done, _ = lib.begin_run(db, item, {"revision": REVISION, "kind": "text", "tracks": hashes})
+    # Small commits leave useful partial records after a crash even for very large tracks.
+    for offset in range(done, len(cues), 200):
+        check()
+        with lib.transaction(db):
+            for n, (a, b, track, text, style, raw) in enumerate(cues[offset:offset + 200], offset):
+                lib.record(db, item, n, a, b, text, {"raw": raw, "track": track, "style": style})
+    if errors:
+        raise ValueError("已保留读到的字幕。其余出错：" + " / ".join(errors))
+
+
+def _boundaries(db, mid):
+    rows = db.execute("""SELECT n.start,n.end FROM jobs j JOIN notes n USING(version)
+                         JOIN runs r USING(version) WHERE j.media=? AND j.layer='subtitles'
+                         AND json_extract(r.provenance,'$.kind')='text'""", (mid,))
+    return {round(v * 5) for row in rows for v in row}
+
+
+def doubts(kind, result):
+    raw = result["raw"].strip()
+    flags = []
+    if result.get("finish") in ("length", "max_tokens"):
+        flags.append("输出未完")
+    reason = re.search(r"需复核[：: ]*([^\n]*)", raw)
+    if ((reason and not re.fullmatch(r"(?:没有|无疑点|无需|无|否|无须复核)[。.!！ ]*", reason[1]))
+            or re.search(r"看不清|听不清|无法辨认", raw)):
+        flags.append("辨识疑点")
+    if kind == "audio" and result.get("peak") and re.fullmatch(
+            r"(声音[：: ]*)?(静音|无声|没有声音|完全无声|未检测到声音)[。.!！ ]*", raw):
+        flags.append("样本非零，模型判断无声")
+    if kind == "visual" and re.search(r"(?:人物|角色|人)[ #]*(?:\d+|[A-Z])\b", raw):
+        flags.append("人物称谓仅限本镜头，身份未核实")
+    return flags
+
+
+def brief(text):
+    # Keep the full raw response verbatim, including the parts omitted here.
+    text = re.sub(r"\s+", " ", text).strip()
+    tags = re.search(r"标签[：:]\s*(.+?)(?:需复核|$)", text)
+    if len(text) <= 120:
+        return text
+    return text[:96] + "…" + (" · " + tags[1].strip()[:55] if tags else "")
+
+
+def observe(engine, spec, kind, start, end, payload, check, *, review=False):
+    """Bound retries per window. A retry never writes a second record for the same input."""
+    for attempt in range(3):
+        check()
+        try:
+            result = engine.ask(spec, kind, start, end, payload, check, review=review)
+            result["attempts"] = attempt + 1
+            return result
+        except (OSError, http.client.HTTPException, models.ModelError):
+            if attempt == 2:
+                raise
+            if engine.child and (engine.child.proc.poll() is not None or attempt > 0):
+                engine.close()
+            time.sleep(.25 * 2 ** attempt)
+
+
+def windows(item, kind, params, check, start, stop, boundaries=()):
+    if kind == "visual":
+        info = json.loads(item["info"])
+        for a, b, chosen, cuts in sampling.visual_windows(
+                item["path"], info, params, check, boundaries, start=start, stop=stop):
+            images = [(sample.time, sampling.jpeg(sample.frame, params["width"])) for sample in chosen]
+            yield a, b, images, {"cuts": cuts}
+    else:
+        yield from sampling.audio_windows(item["path"], item["track"], params, check, start=start, stop=stop)
+
+
+def analyze(engine, spec, kind, a, b, payload, facts, check, review=False):
+    if payload is None:
+        text = "此处无音频样本" if facts.get("gap") else "静音（解码样本全零）"
+        return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
+    result = observe(engine, spec, kind, a, b, payload, check, review=review)
+    result.update(facts, method="model")
+    result["flags"] = doubts(kind, result)
+    return result
+
+
+def store_frames(home, images):
+    paths = []
+    for timestamp, data in images:
+        name = hashlib.sha256(data).hexdigest()
+        file = Path("frames", name[:2], name + ".jpg")
+        path = home / file
+        if not path.is_file() or path.stat().st_size != len(data):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_bytes(data)
+            temp.replace(path)
+        paths.append((timestamp, file.as_posix()))
+    return paths
+
+
+def _source(db, item, check):
+    path = item["path"]
+    if lib.signature(path) != item["stat"]:
+        raise ValueError("原片已变化，请核实并重连")
+    if not item["sha"]:
+        item["sha"] = lib.digest(path, check)
+        if lib.signature(path) != item["stat"]:
+            raise ValueError("读取期间原片发生变化，请重新检查")
+        with lib.transaction(db):
+            if not lib.active(db, item):
+                raise lib.Interrupted
+            db.execute("UPDATE media SET sha=? WHERE id=?", (item["sha"], item["id"]))
+
+
+def process(db, home, item, engine, check):
+    _source(db, item, check)
+    kind = kind_for(item)
+    if kind == "subtitles":
+        _subtitles(db, item, check)
+        return
+    cfg = models.settings(home)
+    spec = resolve(cfg, kind)
+    review = bool(item["parent"])
+    params = sampling.profile(item["mode"], kind, review)
+    provenance = {"revision": REVISION, "kind": kind, **models.identify(spec), "mode": item["mode"],
+                  "sampling": params, "prompt": lib.key(models.PROMPTS[kind]), "review": review}
+    boundaries = set()
+    if kind == "visual":
+        boundaries = _boundaries(db, item["id"])
+        provenance["boundary_key"] = lib.key(sorted(boundaries))
+    else:
+        provenance["track"] = item["track"]
+    n, cursor = lib.begin_run(db, item, provenance)
+    end = item["hi"] if review else item["duration"]
+    if cursor >= end - .000063:
+        return
+    before = time.monotonic()
+    for a, b, payload, facts in windows(item, kind, params, check, cursor, end, boundaries):
+        check()
+        result = analyze(engine, spec, kind, a, b, payload, facts, check, review)
+        if lib.signature(item["path"]) != item["stat"]:
+            raise ValueError("处理期间原片发生变化，请核实后重连")
+        frames = store_frames(home, payload) if kind == "visual" else []
+        follow = None
+        if kind != "asr" and not review and cfg.get("auto_review", True) and result["flags"]:
+            follow = "、".join(result["flags"])
+        with lib.transaction(db):
+            lib.record(db, item, n, a, b, brief(result["raw"]), result, time.monotonic() - before,
+                       frames=frames, review=follow)
+        before = time.monotonic()
+        cursor = b
+        n += 1
+        check(force=True)
+    if cursor < end - .05:
+        raise ValueError(f"音轨在 {lib.stamp(cursor)} 结束，已保留此前记录，请核对时长")
+
+
+def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=False, check=None):
+    """No catalogue writes, including on success. All sample bytes stay in memory."""
+    from .runtime import Meter, exclusive
+    path = str(Path(path).resolve())
+    info = media.inspect(path)
+    start, end = float(start), min(float(end), info["duration"])
+    if not 0 <= start < end:
+        raise ValueError("试跑时间范围无效")
+    item = {"path": path, "info": lib.pack(info), "track": track if track is not None else info["track"]}
+    if kind != "visual" and item["track"] not in info["audio"]:
+        raise ValueError("请选择有效音轨")
+    spec = resolve(models.settings(home), kind)
+    params = sampling.profile(mode, kind)
+    observations = []
+    with exclusive(home, "engine"):
+        engine = models.Engine(Meter(gpu))
+        check = check or (lambda: None)
+        t = time.monotonic()
+        try:
+            for a, b, payload, facts in windows(item, kind, params, check, start, end):
+                result = analyze(engine, spec, kind, a, b, payload, facts, check)
+                if kind == "visual":
+                    result["frames"] = [at for at, _ in payload]
+                observations.append({"start": a, "end": b, **result})
+        finally:
+            engine.close()
+    return {"kind": kind, "model": spec["model"], "observations": observations,
+            "loaded_seconds": round(engine.load_time, 3), "total_seconds": round(time.monotonic() - t, 3),
+            **engine.meter.report()}

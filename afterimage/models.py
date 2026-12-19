@@ -1,0 +1,210 @@
+"""Explicit OpenAI-compatible endpoints or one process owned by this worker."""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import socket
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import library as lib
+from .runtime import Child, Meter
+
+PROMPTS = {
+    "visual": (
+        "你在为影视资料库记录按时间排列的独立取样帧。只记录图片直接支持的内容。"
+        "逐镜写中文，交代先后、构图、前后景、外观、位置、视线、表情变化、细小动作、物件与可见环境。"
+        "区分直接看到的变化和无法看到的帧间过程。不同镜头的人物用本镜头外观或位置描述，"
+        "不要编号、命名、认定跨镜头身份，不猜动机、对白、因果和声音。"
+        "分行写「画面」「画面文字」「标签」。画面文字按原文抄录，看不清标明，不编字。"
+        "标签用具体可检索的名词和动作。确有影响理解的模糊细节，另写「需复核」和具体疑点。"),
+    "audio": (
+        "你是影视原声记录员。只依据此段音频，按先后用中文记录实际听到的声音。"
+        "留意人声交替、语调、笑声、呼吸、重叠、停顿、细小音效、环境声和配乐的进入与离开。"
+        "听到什么写什么，细微也保留。区分听感和不确定的声源，不猜身份、场景或剧情。"
+        "不听写或引用台词。不要因为很轻就认定静音。不要写前言。"
+        "确有影响理解的疑点，另写「需复核」并注明听不清之处。"),
+    "asr": (
+        "按顺序逐字听写这段原声中的话，保留原语言、停顿、犹豫和说到一半的词。"
+        "不翻译、不猜人名、不补全。听不清写[听不清]，无可辨人声写[无人声]。只输出听写。"),
+}
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+def validate(cfg, *, files=False):
+    if not isinstance(cfg, dict) or not set(cfg) <= {"visual", "audio", "asr", "auto_review"}:
+        raise ValueError("设置只接受 visual、audio、asr 和 auto_review")
+    if not isinstance(cfg.get("auto_review", True), bool):
+        raise ValueError("auto_review 需要 true 或 false")
+    for kind, spec in cfg.items():
+        if kind == "auto_review":
+            continue
+        if not isinstance(spec, dict) or not isinstance(spec.get("model"), str) or not spec["model"].strip():
+            raise ValueError(f"{kind} 需要 model 名称")
+        if bool(spec.get("command")) == bool(spec.get("base_url")):
+            raise ValueError(f"{kind} 请只选自管命令或已有服务之一")
+        if "command" in spec:
+            cmd = spec["command"]
+            if (not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd)
+                    or not any("{port}" in a for a in cmd)):
+                raise ValueError("自管命令需要参数列表和独立的 {port} 端口")
+            if files:
+                if not Path(cmd[0]).is_file():
+                    raise ValueError("找不到自管服务的可执行文件")
+                for token in cmd[1:]:
+                    if token.lower().endswith(".gguf") and not Path(spec.get("cwd", ""), token).is_file():
+                        raise ValueError(f"找不到权重 {Path(token).name}")
+        else:
+            url = urlsplit(spec["base_url"])
+            if (url.scheme not in ("http", "https") or not url.hostname
+                    or url.username or url.password or url.query or url.fragment):
+                raise ValueError("服务地址应为 HTTP(S) API 根地址，不能含密钥")
+            if url.hostname not in ("localhost", "127.0.0.1", "::1") and spec.get("allow_remote") is not True:
+                raise ValueError("发送影视片段到本机外需用户明确同意并设置 allow_remote")
+        for name in ("timeout", "startup", "max_tokens"):
+            if name in spec and (not isinstance(spec[name], int) or spec[name] <= 0):
+                raise ValueError(f"{name} 需要正整数")
+        options = spec.get("options", {})
+        if not isinstance(options, dict) or set(options) & {"messages", "model", "stream", "tools", "prompt"}:
+            raise ValueError("options 只用于模型采样参数")
+        if spec.get("key_env") and files and not os.environ.get(spec["key_env"]):
+            raise ValueError("服务要求的环境变量未设置")
+    return cfg
+
+
+def settings(home):
+    path = Path(home) / "models.json"
+    return validate(json.loads(path.read_text("utf-8-sig"))) if path.exists() else {}
+
+
+def save(home, cfg):
+    validate(cfg)
+    Path(home).mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".tmp", dir=home, encoding="utf8", delete=False) as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False, allow_nan=False)
+    os.replace(f.name, Path(home) / "models.json")
+
+
+def identify(spec):
+    """Fingerprint the effective configuration without writing paths or secret values to observations."""
+    files = []
+    for arg in spec.get("command", []):
+        if arg.lower().endswith((".exe", ".gguf")):
+            file = Path(spec.get("cwd", ""), arg)
+            if file.is_file():
+                files.append(lib.signature(file))
+    return {"model": spec["model"], "config": lib.key(spec, files)}
+
+
+def build_request(spec, kind, start, end, media, review=False):
+    prompt = PROMPTS[kind]
+    if review:
+        prompt += " 本次为独立复核。细分前后变化，明确标出仍不确定的部分。"
+    if kind == "visual":
+        content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," +
+                    base64.b64encode(data).decode("ascii")}} for _, data in media]
+        times = "、".join(f"{t - start:.3f}" for t, _ in media)
+        prompt += f"\n各图在片段内的秒数依次为 {times}。"
+    else:
+        content = [{"type": "input_audio", "input_audio": {
+            "data": base64.b64encode(media).decode("ascii"), "format": "wav"}}]
+    content.append({"type": "text", "text": f"片段时长 {end - start:.3f} 秒。\n{prompt}"})
+    return {"model": spec["model"], "messages": [{"role": "user", "content": content}],
+            "temperature": 0, "max_tokens": spec.get("max_tokens", 480 if kind == "visual" else 300),
+            **spec.get("options", {})}
+
+
+def _request(url, timeout, data=None, key_env=None):
+    # Direct connection, no redirects, ambient proxies or automatic uploads to another host.
+    parts = urlsplit(url)
+    client = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = client(parts.hostname, parts.port, timeout=timeout)
+    headers = {"Content-Type": "application/json"}
+    if key_env:
+        headers["Authorization"] = "Bearer " + os.environ[key_env]
+    try:
+        conn.request("POST" if data is not None else "GET", parts.path or "/",
+                     lib.pack(data).encode("utf8") if data is not None else None, headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise ModelError(f"模型接口返回 HTTP {response.status}，请检查服务、模型能力和上下文长度")
+        return response.read()
+    finally:
+        conn.close()
+
+
+class Engine:
+    """Switch only when a different model is needed. External endpoints are never stopped."""
+    def __init__(self, meter=None):
+        self.child = self.spec = self.url = None
+        self.meter = meter or Meter()
+        self.load_time = 0.
+
+    def close(self):
+        if self.child:
+            child, self.child = self.child, None
+            self.meter.tick(child)
+            child.close()
+        self.spec = self.url = None
+
+    def select(self, spec, check):
+        if spec == self.spec and (not self.child or self.child.proc.poll() is None):
+            return
+        self.close()
+        validate({"visual": spec}, files=True)
+        started = time.monotonic()
+        if "command" in spec:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            root = f"http://127.0.0.1:{port}"
+            argv = [a.replace("{port}", str(port)) for a in spec["command"]]
+            self.child = Child(argv, spec.get("cwd"))
+            try:
+                while True:
+                    check()
+                    self.meter.tick(self.child)
+                    if self.child.proc.poll() is not None:
+                        raise ModelError(f"自管模型启动失败，退出码 {self.child.proc.returncode}，请检查参数和可用资源")
+                    try:
+                        _request(root + spec.get("health", "/health"), 1.5, key_env=spec.get("key_env"))
+                        break
+                    except (OSError, http.client.HTTPException, ModelError):
+                        if time.monotonic() - started >= spec.get("startup", 240):
+                            raise ModelError("自管模型启动超时，请检查启动参数和资源") from None
+                        time.sleep(.3)
+            except BaseException:
+                self.close()
+                raise
+            self.url = root + spec.get("api_path", "/v1")
+        else:
+            self.url = spec["base_url"]
+        self.spec = spec
+        self.load_time += time.monotonic() - started
+
+    def ask(self, spec, kind, start, end, media, check, *, review=False):
+        payload = build_request(spec, kind, start, end, media, review)
+        self.select(spec, check)
+        check()
+        t = time.monotonic()
+        try:
+            buf = _request(self.url.rstrip("/") + "/chat/completions", spec.get("timeout", 120),
+                           payload, spec.get("key_env"))
+            data = json.loads(buf)
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
+            if not isinstance(text, str) or not text.strip():
+                raise ModelError("模型没有给出可用记录，请核对模型能力和输出长度")
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, UnicodeError) as exc:
+            raise ModelError("模型返回格式异常，未记作观察") from exc
+        finally:
+            self.meter.tick(self.child)
+        return {"raw": text, "finish": choice.get("finish_reason"), "elapsed": round(time.monotonic() - t, 4),
+                "usage": data.get("usage", {})}
