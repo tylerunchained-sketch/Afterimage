@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import math
 import re
+from array import array
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,8 +97,12 @@ def _present(db, row, detail, low=0., high=math.inf):
         result["track"] = row["track"]
         if row["style"]:
             result["style"] = row["style"]
-    if row["flags"]:
-        result["flags"] = json.loads(row["flags"])
+    flags = json.loads(row["flags"]) if row["flags"] else []
+    if (row["kind"] in ("audio", "asr") and lib.BAD_CLOCK not in flags
+            and lib.outside_clip(row["brief"], row["end"] - row["start"])):
+        flags.append(lib.BAD_CLOCK)
+    if flags:
+        result["flags"] = flags
     if detail:
         result["evidence"] = json.loads(row["body"])
         result["origin"] = json.loads(row["provenance"])
@@ -106,6 +112,31 @@ def _present(db, row, detail, low=0., high=math.inf):
                                 for f in db.execute("SELECT at,file FROM frames WHERE version=? AND n=? ORDER BY at",
                                                     (row["version"], row["n"]))]
     return result
+
+
+def _landmarks(db, sql, params, order, offset, limit):
+    """Sample visible playback time, without loading complete records or favoring dense subtitles."""
+    ids, times = array("q"), array("d")
+    previous = None
+    shift = 0.
+    rows = db.execute(f"SELECT m.id,n.rowid,n.start {sql} ORDER BY {order} LIMIT -1 OFFSET ?",
+                      [*params, offset])
+    for mid, row_id, start in rows:
+        if mid != previous:
+            shift = (times[-1] + 1. if times else 0.) - start
+            previous = mid
+        ids.append(row_id)
+        times.append(shift + start)
+    if len(ids) <= limit:
+        return None
+    chosen = [ids[0]]
+    last = 0
+    for index in range(1, limit):
+        target = times[-1] * index / (limit - 1)
+        pos = bisect_left(times, target, last + 1)
+        last = min(pos, len(ids) - (limit - index))
+        chosen.append(ids[last])
+    return chosen
 
 
 def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, search=None,
@@ -155,24 +186,16 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     if detail:
         fields += ",n.body,r.provenance"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"
-    args = [*params]
-    if overview:
-        # Time-distributed landmarks, not an inference or an invented plot summary.
-        statement = f"""WITH ranked AS (SELECT {fields},row_number() OVER(ORDER BY {order})-1 idx,
-                      count(*) OVER() total {sql})
-                      SELECT * FROM ranked WHERE idx>=? AND
-                      (total-?<=? OR idx-?=0 OR idx=total-1 AND ?>1 OR
-                       (? > 2 AND CAST((idx-?)*(?-1.0)/(total-?-1) AS INT) >
-                       CAST((idx-?-1)*(?-1.0)/(total-?-1) AS INT))) ORDER BY idx LIMIT ?"""
-        args += [offset, offset, limit, offset, limit, limit, offset, limit, offset,
-                 offset, limit, offset, limit]
-    else:
-        statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
-        args += [limit + 1, offset]
-    rows = db.execute(statement, args).fetchall()
+    picks = _landmarks(db, sql, params, order, offset, limit) if overview else None
+    if picks:
+        sql += " AND n.rowid IN (SELECT value FROM json_each(?))"
+        params.append(lib.pack(picks))
+        offset = 0
+    statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
+    rows = db.execute(statement, [*params, limit + 1, offset]).fetchall()
     result = [_present(db, row, detail, start, end if end is not None else math.inf) for row in rows[:limit]]
     return {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
-            "sampled": bool(overview and rows and rows[0]["total"] - offset > len(rows))}
+            "sampled": bool(picks)}
 
 
 def context(db, scope, ref, radius=5., **kwargs):

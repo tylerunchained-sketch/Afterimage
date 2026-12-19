@@ -5,6 +5,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import socket
 import tempfile
 import time
@@ -39,6 +40,18 @@ class ModelError(RuntimeError):
     pass
 
 
+def _weights(path):
+    file = Path(path)
+    if not file.is_file():
+        raise ValueError(f"找不到权重 {file.name}")
+    parts = re.fullmatch(r"(.+)-00001-of-(\d{5})\.gguf", file.name, re.I)
+    if parts:
+        for i in range(2, int(parts[2]) + 1):
+            shard = file.with_name(f"{parts[1]}-{i:05d}-of-{parts[2]}.gguf")
+            if not shard.is_file():
+                raise ValueError(f"缺少分片 {shard.name}")
+
+
 def validate(cfg, *, files=False):
     if not isinstance(cfg, dict) or not set(cfg) <= {"visual", "audio", "asr", "auto_review"}:
         raise ValueError("设置只接受 visual、audio、asr 和 auto_review")
@@ -49,28 +62,38 @@ def validate(cfg, *, files=False):
             continue
         if not isinstance(spec, dict) or not isinstance(spec.get("model"), str) or not spec["model"].strip():
             raise ValueError(f"{kind} 需要 model 名称")
-        if bool(spec.get("command")) == bool(spec.get("base_url")):
+        if ("command" in spec) == ("base_url" in spec):
             raise ValueError(f"{kind} 请只选自管命令或已有服务之一")
+        if not isinstance(spec.get("structured", False), bool):
+            raise ValueError("structured 需要 true 或 false")
+        if "key_env" in spec and not isinstance(spec["key_env"], str):
+            raise ValueError("key_env 需填写环境变量名称")
         if "command" in spec:
             cmd = spec["command"]
             if (not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd)
                     or not any("{port}" in a for a in cmd)):
                 raise ValueError("自管命令需要参数列表和独立的 {port} 端口")
+            for field in ("health", "api_path"):
+                path = spec.get(field, "/")
+                if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+                    raise ValueError(f"{field} 需要以 / 开始的本机路径")
             if files:
                 if not Path(cmd[0]).is_file():
                     raise ValueError("找不到自管服务的可执行文件")
                 for token in cmd[1:]:
-                    if token.lower().endswith(".gguf") and not Path(spec.get("cwd", ""), token).is_file():
-                        raise ValueError(f"找不到权重 {Path(token).name}")
+                    if token.lower().endswith(".gguf"):
+                        _weights(Path(spec.get("cwd", ""), token))
         else:
+            if not isinstance(spec["base_url"], str):
+                raise ValueError("请填写服务地址")
             url = urlsplit(spec["base_url"])
-            if (url.scheme not in ("http", "https") or not url.hostname
+            if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
                     or url.username or url.password or url.query or url.fragment):
                 raise ValueError("服务地址应为 HTTP(S) API 根地址，不能含密钥")
             if url.hostname not in ("localhost", "127.0.0.1", "::1") and spec.get("allow_remote") is not True:
                 raise ValueError("发送影视片段到本机外需用户明确同意并设置 allow_remote")
         for name in ("timeout", "startup", "max_tokens"):
-            if name in spec and (not isinstance(spec[name], int) or spec[name] <= 0):
+            if name in spec and (type(spec[name]) is not int or spec[name] <= 0):
                 raise ValueError(f"{name} 需要正整数")
         options = spec.get("options", {})
         if not isinstance(options, dict) or set(options) & {"messages", "model", "stream", "tools", "prompt"}:
@@ -86,10 +109,10 @@ def settings(home):
 
 
 def save(home, cfg):
-    validate(cfg)
+    data = json.dumps(validate(cfg), indent=2, ensure_ascii=False, allow_nan=False)
     Path(home).mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", suffix=".tmp", dir=home, encoding="utf8", delete=False) as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False, allow_nan=False)
+        f.write(data)
     os.replace(f.name, Path(home) / "models.json")
 
 
@@ -135,8 +158,9 @@ def build_request(spec, kind, start, end, media, review=False):
         prompt = f"片段时长 {end - start:.3f} 秒。\n{prompt}"
     content.append({"type": "text", "text": prompt})
     messages.append({"role": "user", "content": content})
+    tokens = (1200 if review else 896) if kind == "visual" else 300
     return {"model": spec["model"], "messages": messages,
-            "temperature": 0, "max_tokens": spec.get("max_tokens", (1200 if review else 896) if kind == "visual" else 300),
+            "temperature": 0, "max_tokens": spec.get("max_tokens", tokens),
             **spec.get("options", {}), **extra}
 
 

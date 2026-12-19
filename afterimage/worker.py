@@ -163,13 +163,14 @@ def status(db, *, archived=False):
     estimate = total = complete = 0.
     unknown = False
     for row in rows.values():
+        row_total = row_complete = 0.
         for job in row["jobs"]:
-            if job["state"] in ("missing", "blocked") or row["pos"] is None:
+            if job["state"] == "missing":
                 continue
             span = job["range"][1] - job["range"][0]
-            total += span
-            complete += job["progress"] * span
-            if job["state"] not in ("running", "pending") or job["kind"] == "subtitles":
+            row_total += span
+            row_complete += job["progress"] * span
+            if row["pos"] is None or job["state"] not in ("running", "pending") or job["kind"] == "subtitles":
                 continue
             group = (job["kind"], row["mode"], job["review"])
             rate = rates.get(group)
@@ -178,6 +179,10 @@ def status(db, *, archived=False):
                 estimate += job["eta"]
             else:
                 unknown = True
+        row["progress"] = round(row_complete / row_total, 4) if row_total else 0.
+        if row["pos"] is not None:
+            total += row_total
+            complete += row_complete
     return {"worker": active, "intent": intent, "interrupted": not active and any(
         j["state"] == "running" for row in rows.values() for j in row["jobs"]),
         "progress": round(complete / total, 4) if total else 0., "eta": None if unknown else round(estimate),

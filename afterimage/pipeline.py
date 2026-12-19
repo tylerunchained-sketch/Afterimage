@@ -119,9 +119,13 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False):
     if payload is None:
         text = "此处无音频样本" if facts.get("gap") else "静音（解码样本全零）"
         return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
+    if not spec:
+        raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
     result = observe(engine, spec, kind, a, b, payload, check, review=review)
     result.update(facts, method="model")
     result["flags"] = doubts(kind, result)
+    if kind in ("audio", "asr") and lib.outside_clip(result["raw"], b - a):
+        result["flags"].append(lib.BAD_CLOCK)
     return result
 
 
@@ -145,6 +149,9 @@ def _source(db, item, check):
     if lib.signature(path) != item["stat"]:
         raise ValueError("原片已变化，请核实并重连")
     if not item["sha"]:
+        fingerprint = json.loads(item["info"]).get("sample_id")
+        if fingerprint and fingerprint != lib.sample_id(path):
+            raise ValueError("原片内容在导入后发生变化，请重新核实")
         item["sha"] = lib.digest(path, check)
         if lib.signature(path) != item["stat"]:
             raise ValueError("读取期间原片发生变化，请重新检查")
@@ -161,12 +168,15 @@ def process(db, home, item, engine, check):
         _subtitles(db, item, check)
         return
     cfg = models.settings(home)
-    spec = resolve(cfg, kind)
+    # A track containing only true zero samples can be classified without any model.
+    spec = resolve(cfg, kind) if kind == "visual" else cfg.get(kind) or cfg.get("audio")
     review = bool(item["parent"])
     params = sampling.profile(item["mode"], kind, review)
-    provenance = {"revision": REVISION, "kind": kind, **models.identify(spec), "mode": item["mode"],
-                  "sampling": params, "prompt": lib.key(models.build_request(
-                      spec, kind, 0, 1, [] if kind == "visual" else b"", review)["messages"]), "review": review}
+    provenance = {"revision": REVISION, "kind": kind, "mode": item["mode"],
+                  "sampling": params, "review": review}
+    if spec:
+        prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review)
+        provenance.update(models.identify(spec), prompt=lib.key(prompt["messages"]))
     boundaries = set()
     if kind == "visual":
         boundaries = _boundaries(db, item["id"])
@@ -175,7 +185,7 @@ def process(db, home, item, engine, check):
         provenance["track"] = item["track"]
     n, cursor = lib.begin_run(db, item, provenance)
     end = item["hi"] if review else item["duration"]
-    if cursor >= end - .000063:
+    if n and cursor >= end - (.000063 if kind == "visual" else .05):
         return
     before = time.monotonic()
     for a, b, payload, facts in windows(item, kind, params, check, cursor, end, boundaries):

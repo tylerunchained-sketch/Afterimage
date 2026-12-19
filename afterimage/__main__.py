@@ -62,7 +62,7 @@ def parser():
     cmd("retry", "重试未完成的失败任务").add_argument("id", nargs="?", type=int)
     cmd("status", "查看队列、错误和预计剩余时间").add_argument("--all", action="store_true")
     for name, help in zip(CONTROLS, ("按需启动", "从断点继续", "暂停，保留已加载的模型", "暂停并释放自管资源",
-                                     "保存后停止处理", "保存并退出处理进程和面板")):
+                                     "保存后停止处理", "保存并退出处理进程和面板"), strict=True):
         p = cmd(name, help)
         if name in ("start", "resume"):
             p.add_argument("--foreground", action="store_true", help="等处理结束并返回队列状态")

@@ -71,6 +71,12 @@ class ConnectionDialog(QDialog):
             result["structured"] = True
         return result
 
+    def accept(self):
+        if self.type.currentData() == "managed" and not all(
+                field.text().strip() for field in (self.server, self.weight, self.projector)):
+            return error(self, "请选择服务程序、已有权重和多模态投影文件。其他启动方式可直接编辑高级设置。")
+        super().accept()
+
 
 class ProbeDialog(QDialog):
     def __init__(self, parent, path, info):
@@ -169,10 +175,11 @@ class ModelPage(QWidget):
         cfg = self.check()
         if cfg is None:
             return
-        if any(isinstance(v, dict) and v.get("allow_remote") for v in cfg.values()):
-            if QMessageBox.question(self, "机器外的服务", "此设置允许把所选影片的图片或原声发往指定的外部服务。确认保存？",
-                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
+        remote = any(isinstance(v, dict) and v.get("allow_remote") for v in cfg.values())
+        if remote and QMessageBox.question(
+                self, "机器外的服务", "此设置允许把所选影片的图片或原声发往指定的外部服务。确认保存？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         try:
             models.save(self.home, cfg)
             self.reload()

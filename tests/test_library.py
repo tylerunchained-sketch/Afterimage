@@ -56,9 +56,8 @@ class QueueTests(FilmCase):
         with lib.transaction(self.db):
             lib.record(self.db, first, 0, 0, 2, "first", {"raw": "first"})
         lib.reset(self.db, mid, "visual")
-        with self.assertRaises(lib.Interrupted):
-            with lib.transaction(self.db):
-                lib.record(self.db, first, 1, 2, 4, "late", {})
+        with self.assertRaises(lib.Interrupted), lib.transaction(self.db):
+            lib.record(self.db, first, 1, 2, 4, "late", {})
         lib.finish(self.db, first, "done")
         rerun = self.claim()
         self.assertNotEqual(first["version"], rerun["version"])

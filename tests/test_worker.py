@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 from afterimage import library as lib, models, pipeline, worker, runtime
 from .support import FilmCase
@@ -121,3 +122,42 @@ class WorkerTests(FilmCase):
     def test_no_false_doubt(self):
         self.assertEqual(pipeline.doubts("visual", {"raw": "需复核：无。"}), [])
         self.assertTrue(pipeline.doubts("audio", {"raw": "静音。", "peak": .1}))
+
+    def test_priority_during_processing_and_single_worker(self):
+        long = self.add(self.film("long.mkv", seconds=16))
+        short = self.add(self.film("next.mkv"), ep=2)
+        models.save(self.home, fixture(self.root, "slow"))
+        process = self.launch()
+        self.wait_for(lambda: (self.root / "calls.log").exists() and self.calls())
+        self.assertEqual(worker.start(self.db, foreground=True), {"worker": "busy"})
+        lib.rearrange(self.db, short, "first")
+        self.wait_for(lambda: self.db.execute("SELECT state FROM jobs WHERE media=? AND layer='audio'",
+                                             (short,)).fetchone()[0] == "done")
+        self.assertNotEqual(self.db.execute("SELECT state FROM jobs WHERE media=? AND layer='audio'",
+                                            (long,)).fetchone()[0], "done")
+        self.assertEqual(process.wait(12), 0)
+        self.assertEqual(len({r[0] for r in self.calls()}), 1)
+        self.assertEqual(worker.status(self.db)["progress"], 1.)
+
+    def test_bounded_timeout_and_request_separation(self):
+        spec = {"base_url": "http://127.0.0.1:8888/v1", "model": "fixture", "timeout": 2,
+                "structured": True}
+        with (patch.object(models, "_request", side_effect=TimeoutError) as call,
+              self.assertRaises(TimeoutError)):
+            pipeline.observe(models.Engine(), spec, "audio", 30, 36, b"wave", lambda: None)
+        self.assertEqual(call.call_count, 3)
+        _, timeout, payload, _ = call.call_args.args
+        self.assertEqual(timeout, 2)
+        self.assertNotIn("image_url", str(payload))
+        self.assertEqual(payload["messages"][-1]["content"][0]["type"], "input_audio")
+        self.assertEqual(payload["response_format"]["json_schema"]["schema"]["required"], ["声音"])
+
+    def test_missing_shard(self):
+        file = self.root / "weights-00001-of-00002.gguf"
+        file.touch()
+        cfg = fixture(self.root)
+        cfg["visual"]["command"].append(str(file))
+        with self.assertRaisesRegex(ValueError, "分片"):
+            models.validate(cfg, files=True)
+        (self.root / "weights-00002-of-00002.gguf").touch()
+        models.validate(cfg, files=True)

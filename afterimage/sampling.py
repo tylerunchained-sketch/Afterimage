@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import math
 import wave
+from itertools import pairwise
 from dataclasses import dataclass
 
 import av
@@ -50,7 +51,7 @@ def jpeg(frame, width=None):
 def choose(samples, count):
     cuts = [i for i, s in enumerate(samples) if i and s.cut]
     edges = [0, *cuts, len(samples)]
-    chosen = {(a + b - 1) // 2 for a, b in zip(edges, edges[1:])}
+    chosen = {(a + b - 1) // 2 for a, b in pairwise(edges)}
     while len(chosen) < min(count, len(samples)):
         def score(i):
             distance = min(abs(samples[i].time - samples[j].time) for j in chosen)
@@ -184,6 +185,20 @@ def _pcm(path, track, rate, start, stop, check):
                 return
 
 
+def _rises(samples, rate):
+    """Relative times of abrupt level increases, not guesses about what caused them."""
+    step = rate // 50
+    count = len(samples) // step
+    if count < 9:
+        return []
+    blocks = samples[:count * step].reshape(count, step, -1)
+    level = np.sqrt(np.mean(blocks * blocks, axis=(1, 2)))
+    prior = np.lib.stride_tricks.sliding_window_view(level, 8)[:-1]
+    threshold = np.maximum(level.max() * .1, 4 * np.median(prior, axis=1))
+    hits = np.flatnonzero(level[8:] > threshold) + 8
+    return [int(i) / 50 for j, i in enumerate(hits) if not j or i - hits[j - 1] > 5]
+
+
 def _clip(samples, rate):
     peak = float(np.max(np.abs(samples)))
     if not peak:
@@ -197,7 +212,8 @@ def _clip(samples, rate):
     if highest < .002:
         gain = .08 / highest
         mono = mono * gain
-    return wav(mono, rate), {"peak": peak, "gain": gain, "single_channel": fallback}
+    return wav(mono, rate), {"peak": peak, "gain": gain, "single_channel": fallback,
+                             "level_rises_relative": _rises(samples, rate)}
 
 
 def audio_windows(path, track, cfg, check, *, start=0., stop=None):

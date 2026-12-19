@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtCore import QTimer, QSize
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QStackedWidget, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
@@ -51,6 +52,7 @@ class Window(QMainWindow):
             self.tabs.append(tab)
             nav.addWidget(tab)
         nav.addStretch()
+        nav.addWidget(button("   接入 Agent", self.agent_guide))
         self.state = label("本地处理", "small")
         self.state.setContentsMargins(12, 7, 0, 7)
         nav.addWidget(self.state)
@@ -107,8 +109,8 @@ class Window(QMainWindow):
         self.stack.setCurrentIndex(index)
         self.title.setText(self.names[index])
         self.reload.setVisible(index == 1)
-        self.add.setVisible(index == 0)
-        self.folder.setVisible(index == 0)
+        self.add.setVisible(index == 0 and bool(self.queue.rows))
+        self.folder.setVisible(index == 0 and bool(self.queue.rows))
         if index == 1:
             self.library.refresh()
         else:
@@ -150,6 +152,33 @@ class Window(QMainWindow):
 
     def clear_message(self):
         self.banner.hide()
+
+    def agent_guide(self):
+        root = Path(__file__).resolve().parent.parent
+        skill = root / "skills" / "afterimage" / "SKILL.md"
+        launcher = root / "Afterimage.cmd"
+        dialog = QDialog(self)
+        dialog.setWindowTitle("接入本地 Agent")
+        dialog.resize(590, 360)
+        prompt = (f"请阅读本机的 {skill}，用以下启动器操作 Afterimage：\n"
+                  f'& "{launcher}" --home "{self.home}"\n'
+                  "讨论作品之前，以本次对话明确给出的观看进度为准，未提供时先问我。")
+        body = QPlainTextEdit(prompt)
+        body.setReadOnly(True)
+        caption = label("把下面这段话发给你的本地 Agent，再告诉它想做什么。查阅已有资料时可以关闭面板和模型。", "muted", True)
+
+        def copy():
+            QApplication.clipboard().setText(prompt)
+            caption.setText("已复制。指引中包含本机目录，请只发给可信的本地 Agent。")
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label("让 Agent 使用这份资料库", "h2"))
+        layout.addWidget(caption)
+        layout.addWidget(body)
+        layout.addLayout(box(None, button("关闭", dialog.accept), button("复制指引", copy, "primary")))
+        dialog.exec()
 
     def report(self, title, text, retry=False):
         dialog = QDialog(self)

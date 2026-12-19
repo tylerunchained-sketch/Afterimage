@@ -55,8 +55,8 @@ class QueuePage(QWidget):
         image = label()
         image.setPixmap(icon("folder", "#348773", 56).pixmap(56, 56))
         image.setAlignment(Qt.AlignCenter)
-        heading = label("拖入视频或文件夹", "h2")
-        caption = label("自动识别集数、音轨和字幕，导入前可以逐项核对。", "muted")
+        heading = label("拖入视频或文件夹", "title")
+        caption = label("自动识别集数、音轨和字幕。核对并开始后，才会加载模型。", "muted")
         for w in (heading, caption):
             w.setAlignment(Qt.AlignCenter)
         empty.setLayout(box(None, image, heading, caption,
@@ -118,6 +118,10 @@ class QueuePage(QWidget):
         ready = any(j["state"] in ("running", "pending") for row in queued
                     if row["id"] not in status["blocked"] for j in row["jobs"])
         self.pages.setCurrentIndex(int(bool(rows)))
+        self.summary_box.setVisible(bool(rows) or active or bool(status["last_error"]))
+        self.title.setText(f"影片列表   {len(queued)}" if rows else "导入影片")
+        self.window.add.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
+        self.window.folder.setVisible(bool(rows) and self.window.stack.currentIndex() == 0)
         self.start.setEnabled(ready and (not active or paused))
         self.start.setText("继续处理" if paused or status["interrupted"] or status["intent"] == "release" else "开始处理")
         self.release.setEnabled(active)
@@ -125,7 +129,6 @@ class QueuePage(QWidget):
         done = sum(all(j["state"] in ("done", "missing") for j in r["jobs"]) for r in queued)
         self.count.setText(f'{int(status["progress"] * 100)}%')
         self.progress.setValue(int(status["progress"] * 1000))
-        self.title.setText(f"影片列表   {len(queued)}")
         total = len(queued)
         headline = f"已完成 {done} / {total} 项" if total else "尚未加入影片"
         activity = "按需处理，队列完成后自动释放自管模型。"
@@ -184,13 +187,9 @@ class QueuePage(QWidget):
                 elif state == "running" and job["progress"]:
                     text = f'{int(job["progress"]*100)}%'
                 cell(view, i, col, text, tip=job["error"] or f'已保存 {job["count"]} 条', color=COLORS[state])
-            relevant = [j for j in row["jobs"] if j["state"] != "missing"]
-            span = sum(j["range"][1] - j["range"][0] for j in relevant)
-            progress = sum(j["progress"] * (j["range"][1] - j["range"][0]) for j in relevant)
-            cell(view, i, 6, f"{int(100 * progress / span)}%" if span else "—")
-        if rows:
-            if view.currentRow() != index:
-                view.setCurrentCell(index, 0)
+            cell(view, i, 6, f"{int(100 * row['progress'])}%")
+        if rows and view.currentRow() != index:
+            view.setCurrentCell(index, 0)
         view.setUpdatesEnabled(True)
         view.blockSignals(False)
         self.selected()
@@ -295,7 +294,7 @@ class QueuePage(QWidget):
         menu.addAction("重试失败项", lambda: lib.retry(self.db, mid))
         rerun = menu.addMenu("重新分析，保留旧版本")
         for layer in lib.LAYERS:
-            rerun.addAction(lib.LABELS[layer], lambda checked=False, l=layer: lib.reset(self.db, mid, l))
+            rerun.addAction(lib.LABELS[layer], lambda checked=False, name=layer: lib.reset(self.db, mid, name))
         rerun.addAction("所有层", lambda: lib.reset(self.db, mid))
         menu.addSeparator()
         if row["pos"] is None:

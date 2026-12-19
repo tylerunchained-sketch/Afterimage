@@ -17,6 +17,7 @@ MODES = ("standard", "deep")
 ASR = ["@asr"]
 SKIP = ["@missing"]
 PERSON_CODE = re.compile(r"(?:人物|角色|男生|女生|男子|女子|人)[ #_\-]*(?:\d+|[A-ZＡ-Ｚ])(?![a-zA-Z0-9])")
+BAD_CLOCK = "模型标注时间越界，请以原片时间为准"
 LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
           "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
@@ -31,6 +32,17 @@ def local_people(text):
     """Keep invented person codes out of indexes while retaining the original model record."""
     text = re.sub(r"[（(]" + PERSON_CODE.pattern + r"[)）]", "", text)
     return PERSON_CODE.sub("本镜头人物", text)
+
+
+def outside_clip(text, span):
+    """Detect model-supplied timing claims, without changing the original text."""
+    for value in re.findall(r"(?<![\d:])(?:\d+:)?\d{1,2}:\d\d(?:[.,]\d+)?(?=\s|[：:–—-]|$)", text):
+        try:
+            if seconds(value) > span + .01:
+                return True
+        except ValueError:
+            return True
+    return False
 
 
 def key(*items):
@@ -63,6 +75,17 @@ def signature(path):
     return pack([s.st_size, s.st_mtime_ns])
 
 
+def sample_id(path):
+    """Give items moved before first processing a cheap identity. Evidence uses a full digest."""
+    size = Path(path).stat().st_size
+    h = hashlib.sha256(str(size).encode())
+    with open(path, "rb") as f:
+        for index in range(5):
+            f.seek(max(0, size - 65536) * index // 4)
+            h.update(f.read(65536))
+    return h.hexdigest()
+
+
 def digest(path, check=lambda: None):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -83,7 +106,7 @@ def connect(home=HOME, *, readonly=False):
         db = sqlite3.connect(path, timeout=8, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
-    if not readonly and not db.execute("PRAGMA user_version").fetchone()[0]:
+    if not readonly and db.execute("PRAGMA user_version").fetchone()[0] < 2:
         db.executescript("""
         PRAGMA journal_mode=WAL;
         BEGIN IMMEDIATE;
@@ -100,6 +123,8 @@ def connect(home=HOME, *, readonly=False):
             elapsed REAL DEFAULT 0, error TEXT DEFAULT ''
         );
         CREATE UNIQUE INDEX IF NOT EXISTS primary_job ON jobs(media,layer) WHERE parent IS NULL;
+        CREATE INDEX IF NOT EXISTS by_title ON media(title,ep);
+        CREATE INDEX IF NOT EXISTS by_job ON jobs(version);
         CREATE INDEX IF NOT EXISTS schedule ON jobs(state,media);
         CREATE TABLE IF NOT EXISTS runs (
             version TEXT PRIMARY KEY, media INTEGER NOT NULL REFERENCES media(id), layer TEXT,
@@ -116,7 +141,8 @@ def connect(home=HOME, *, readonly=False):
             PRIMARY KEY(version,n,at), FOREIGN KEY(version,n) REFERENCES notes(version,n)
         );
         CREATE TABLE IF NOT EXISTS control (name TEXT PRIMARY KEY, value TEXT);
-        PRAGMA user_version=1;
+        CREATE INDEX IF NOT EXISTS by_source ON runs(media,layer,version);
+        PRAGMA user_version=2;
         COMMIT;
         """)
     return db
@@ -183,14 +209,13 @@ def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"
     subs = list(dict.fromkeys(info["subs"] if subs is None else subs))
     _validate(title, ep, mode, track, subs, info)
     stat = signature(path)
+    info = {**info, "sample_id": sample_id(path)}
     with transaction(db):
         row = db.execute("SELECT * FROM media WHERE path=?", (path,)).fetchone()
         if row:
             if row["stat"] != stat:
                 raise ValueError("同名文件已变化，请先核实并重连原片")
-            if row["pos"] is None:
-                db.execute("UPDATE media SET pos=(SELECT coalesce(max(pos),0)+1 FROM media) WHERE id=?",
-                           (row["id"],))
+            _restore_position(db, row["id"])
             return row["id"]
         mid = db.execute("""INSERT INTO media(path,title,ep,mode,track,subs,info,duration,stat,pos)
             VALUES(?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(pos),0)+1 FROM media))""",
@@ -235,14 +260,24 @@ def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None):
         _reset(db, new, layers, False)
 
 
+def _restore_position(db, mid):
+    db.execute("""UPDATE media SET pos=(SELECT coalesce(max(pos),0)+1 FROM media)
+                  WHERE id=? AND pos IS NULL""", (mid,))
+
+
 def reset(db, mid, layer=None, *, force=True):
     with transaction(db):
+        _restore_position(db, mid)
         _reset(db, medium(db, mid), (layer,) if layer else LAYERS, force)
 
 
 def retry(db, mid=None):
     with transaction(db):
+        if mid is not None:
+            _restore_position(db, mid)
         return db.execute("""UPDATE jobs SET state='pending',error='' WHERE state='failed'
+            AND media IN (SELECT id FROM media WHERE pos IS NOT NULL)
+            AND (parent IS NULL OR parent IN (SELECT version FROM jobs WHERE parent IS NULL))
             AND (? IS NULL OR media=?)""", (mid, mid)).rowcount
 
 
@@ -266,13 +301,19 @@ def relink(db, mid, path, check=lambda: None):
     row = medium(db, mid)
     path = str(Path(path).resolve(strict=True))
     before = signature(path)
-    expected = row["sha"] or digest(row["path"], check)
-    if digest(path, check) != expected or signature(path) != before:
+    expected = row["sha"]
+    if not expected:
+        if Path(row["path"]).is_file() and signature(row["path"]) == row["stat"]:
+            expected = digest(row["path"], check)
+        elif sample_id(path) != json.loads(row["info"]).get("sample_id"):
+            raise ValueError("文件与导入时的样本不一致，未改变关联")
+    actual = digest(path, check)
+    if (expected and actual != expected) or signature(path) != before:
         raise ValueError("内容与原片不同，未改变关联。不同剪辑请单独导入。")
     with transaction(db):
         if medium(db, mid)["path"] != row["path"]:
             raise ValueError("关联已被修改，请刷新")
-        db.execute("UPDATE media SET path=?,stat=?,sha=? WHERE id=?", (path, before, expected, mid))
+        db.execute("UPDATE media SET path=?,stat=?,sha=? WHERE id=?", (path, before, actual, mid))
 
 
 def schedule_review(db, mid, layer, lo, hi, reason="manual", *, parent=None):
@@ -289,6 +330,7 @@ def schedule_review(db, mid, layer, lo, hi, reason="manual", *, parent=None):
                 AND media=? AND layer=? AND parent IS NULL AND n.end>? AND n.start<?""",
                 (parent, mid, layer, lo, hi)).fetchone():
             raise ValueError("请先完成这一段的首次观察")
+        _restore_position(db, mid)
         previous = db.execute("SELECT id FROM jobs WHERE parent=? AND lo=? AND hi=? AND reason=? AND state IN ('pending','running')",
                               (parent, lo, hi, reason)).fetchone()
         if previous:

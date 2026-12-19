@@ -70,3 +70,9 @@ class MediaTests(FilmCase):
         self.assertTrue(stats["single_channel"])
         self.assertGreater(stats["gain"], 1)
         self.assertTrue(any(data[44:]))
+
+    def test_level_changes_keep_source_offsets(self):
+        channels = np.zeros((32000, 2), np.float32)
+        channels[4800:5600] = .03
+        channels[19200:20000] = .05
+        self.assertEqual(samp._clip(channels, 16000)[1]["level_rises_relative"], [.3, 1.2])

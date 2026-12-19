@@ -1,4 +1,6 @@
 """Small shared widgets for the Windows desktop."""
+from contextlib import suppress
+
 from PySide6.QtCore import Qt, QObject, QRunnable, QThreadPool, Signal, Slot, QRectF, QPointF
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLayout,
@@ -262,10 +264,9 @@ class _Task(QRunnable):
             result, failure = self.work(), None
         except Exception as exc:
             result, failure = None, exc
-        try:
+        # The receiving window may have closed while the task was running.
+        with suppress(RuntimeError):
             self.signals.complete.emit(result, failure)
-        except RuntimeError:
-            pass  # The receiving window was closed.
 
 
 def background(parent, work, success, finished=None):

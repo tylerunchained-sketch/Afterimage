@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
@@ -33,6 +35,9 @@ class LibraryPage(QWidget):
         self.through.textChanged.connect(self.clear_scope)
         self.through.returnPressed.connect(self.confirm)
         self.episode = combo([("全部可见集", None)])
+        self.episode.setMaximumWidth(185)
+        self.episode.activated.connect(self.episode_changed)
+        self.selected_episodes = []
         self.layer = combo([("全部来源", None), ("画面", "visual"), ("声音", "audio"), ("字幕", "subtitles")])
         self.filter = QLineEdit()
         self.filter.setClearButtonEnabled(True)
@@ -126,6 +131,7 @@ class LibraryPage(QWidget):
     def clear_scope(self):
         self.stop_audio()
         self.scope = self.anchor = self.version = None
+        self.selected_episodes = []
         self.note.setText("看完第 2 集填 2，看到第 3 集 12 分 30 秒填 3@12:30。电影按第 1 集填写，全部看完填 end。")
         self.episode.clear()
         self.episode.addItem("全部可见集", None)
@@ -145,11 +151,34 @@ class LibraryPage(QWidget):
             for row in items:
                 name = f'第 {row["episode"]} 集 · #{row["id"]}'
                 self.episode.addItem(name + ("" if row["original"] else " · 离线"), row["id"])
+            self.selected_episodes = []
+            if len(items) > 1:
+                self.episode.addItem("多集对照…", -1)
             self.episode.setToolTip("原片离线时仍可查阅已保存的图文。")
             self.note.setText(f"当前可查 {len(items)} 项。跨过观看进度的记录将整条隐藏。")
             self.search()
         except Exception as exc:
             error(self, exc)
+
+    def episode_changed(self):
+        if self.episode.currentData() == -1:
+            from PySide6.QtWidgets import QInputDialog
+            text, ok = QInputDialog.getText(self, "多集对照", "用逗号分隔集数，例如 1, 3, 5",
+                                            text=", ".join(map(str, self.selected_episodes)))
+            if not ok:
+                self.episode.setCurrentIndex(0)
+                return
+            try:
+                numbers = [int(x.strip()) for x in text.replace("，", ",").split(",")]
+                available = {r["episode"] for r in reader.coverage(self.db, self.scope)}
+                if not set(numbers).issubset(available):
+                    raise ValueError
+            except ValueError:
+                self.episode.setCurrentIndex(0)
+                return error(self, "请填写本次观看范围内的集数")
+            self.selected_episodes = list(dict.fromkeys(numbers))
+            self.episode.setItemText(self.episode.currentIndex(), "第 " + "、".join(map(str, self.selected_episodes)) + " 集…")
+        self.search()
 
     def search(self, overview=False):
         self.overview, self.anchor, self.version = overview, None, None
@@ -164,7 +193,9 @@ class LibraryPage(QWidget):
             if self.anchor:
                 data = reader.context(self.db, self.scope, self.anchor, 6., limit=40, offset=offset)
             else:
-                data = reader.query(self.db, self.scope, mid=self.episode.currentData(),
+                mid = self.episode.currentData()
+                data = reader.query(self.db, self.scope, mid=None if mid == -1 else mid,
+                                    episodes=self.selected_episodes if mid == -1 else (),
                                     layer=self.layer.currentData(), start=lib.seconds(self.low.text() or 0),
                                     end=lib.seconds(self.high.text()) if self.high.text() else None,
                                     search=self.filter.text().strip(), limit=40, offset=offset,
@@ -220,8 +251,15 @@ class LibraryPage(QWidget):
                 self.raw.setPlainText(lib.local_people(text) if kind == "visual" else text)
                 tags = [record["origin"].get("model", ""), record.get("style", ""), record.get("reason", ""),
                         *record.get("flags", []), "跨查询边界" if row.get("overlaps_edge") else ""]
+                tooltip = record["ref"]
+                if kind == "audio":
+                    tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
+                    changes = evidence.get("level_rises_relative", [])
+                    if changes:
+                        tags.append(f"{len(changes)} 处音量突升")
+                        tooltip += "\n音量突升位置\n" + "、".join(lib.stamp(row["start"] + t) for t in changes)
                 self.source.setText(" · ".join(filter(None, tags)) or "原文记录")
-                self.source.setToolTip(record["ref"])
+                self.source.setToolTip(tooltip)
                 self.frames = record.get("frames", [])
                 if not self.frames:
                     try:
@@ -327,7 +365,8 @@ class LibraryPage(QWidget):
         menu = QMenu(self)
         for row in versions:
             name = lib.LABELS[row["layer"]] + ("复核" if row["parent"] else "")
-            action = menu.addAction(f'{name}   ·   {row["version"][:8]}   ·   {row["visible"]} 条')
+            stamp = datetime.fromtimestamp(row["created"]).strftime("%m-%d %H:%M")
+            action = menu.addAction(f'{stamp}   ·   {name}   ·   {row["version"][:8]}   ·   {row["visible"]} 条')
             action.setData(row["version"])
         chosen = menu.exec(self.revisions.mapToGlobal(self.revisions.rect().bottomLeft()))
         if chosen:
