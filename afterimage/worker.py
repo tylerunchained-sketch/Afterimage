@@ -5,6 +5,7 @@ import json
 import os
 import subprocess as sp
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -35,10 +36,12 @@ def start(db, *, foreground=False):
         flags = HIDDEN | (sp.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         env = dict(os.environ, AFTERIMAGE_HOME=str(home))
         try:
-            sp.Popen([sys.executable, "-m", "afterimage", "_worker"], env=env,
-                     cwd=Path(__file__).resolve().parent.parent, creationflags=flags,
-                     stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
-                     start_new_session=os.name != "nt")
+            child = sp.Popen([sys.executable, "-m", "afterimage", "_worker"], env=env,
+                             cwd=Path(__file__).resolve().parent.parent, creationflags=flags,
+                             stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                             start_new_session=os.name != "nt")
+            # Reap the process while a panel stays open, without tying its lifetime to the panel.
+            threading.Thread(target=child.wait, daemon=True).start()
         except OSError:
             control(db, "stop")
             raise

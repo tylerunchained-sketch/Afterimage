@@ -74,7 +74,7 @@ def doubts(kind, result):
     if kind == "audio" and result.get("peak") and re.fullmatch(
             r"(声音[：: ]*)?(静音|无声|没有声音|完全无声|未检测到声音)[。.!！ ]*", raw):
         flags.append("样本非零，模型判断无声")
-    if kind == "visual" and re.search(r"(?:人物|角色|人)[ #]*(?:\d+|[A-Z])\b", raw):
+    if kind == "visual" and lib.PERSON_CODE.search(raw):
         flags.append("人物称谓仅限本镜头，身份未核实")
     return flags
 
@@ -188,7 +188,8 @@ def process(db, home, item, engine, check):
         if kind != "asr" and not review and cfg.get("auto_review", True) and result["flags"]:
             follow = "、".join(result["flags"])
         with lib.transaction(db):
-            lib.record(db, item, n, a, b, brief(result["raw"]), result, time.monotonic() - before,
+            text = lib.local_people(result["raw"]) if kind == "visual" else result["raw"]
+            lib.record(db, item, n, a, b, brief(text), result, time.monotonic() - before,
                        frames=frames, review=follow)
         before = time.monotonic()
         cursor = b

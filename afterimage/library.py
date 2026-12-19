@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ LAYERS = ("subtitles", "visual", "audio")
 MODES = ("standard", "deep")
 ASR = ["@asr"]
 SKIP = ["@missing"]
+PERSON_CODE = re.compile(r"(?:人物|角色|男生|女生|男子|女子|人)[ #_\-]*(?:\d+|[A-ZＡ-Ｚ])(?![a-zA-Z0-9])")
 LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
           "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
@@ -23,6 +25,12 @@ LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
 
 def pack(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def local_people(text):
+    """Keep invented person codes out of indexes while retaining the original model record."""
+    text = re.sub(r"[（(]" + PERSON_CODE.pattern + r"[)）]", "", text)
+    return PERSON_CODE.sub("本镜头人物", text)
 
 
 def key(*items):

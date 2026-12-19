@@ -1,0 +1,313 @@
+"""Desktop controls for the same queue used by the command line."""
+from contextlib import closing
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QMenu, QProgressBar,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from . import importer, library as lib, media, worker
+from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
+
+COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236",
+          "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3"}
+
+
+class QueuePage(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window = window
+        self.db = window.db
+        self.rows = []
+        self.report = {}
+        self.count = label("0%", "number")
+        self.summary = label("", "h2")
+        self.activity = label("", "muted", True)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setTextVisible(False)
+        self.start = button("开始处理", self.run, "primary", "play")
+        self.pause = button("暂停", lambda: self.command("pause"), symbol="pause")
+        self.release = button("释放模型", lambda: self.command("release"))
+        self.release.setToolTip("在当前请求结束后暂停并释放自管模型，外部服务不受影响")
+        controls = box(self.count, box(self.summary, self.activity, vertical=True, gap=4),
+                       self.pause, self.release, self.start, gap=12)
+        controls.setStretch(1, 1)
+        self.summary_box = panel(controls, self.progress)
+        self.title = label("", "h2")
+        self.archive = QCheckBox("显示已移出")
+        self.archive.toggled.connect(self.refresh)
+        self.notices = button("", self.show_errors, "link")
+        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "进度"],
+                          [0, 65, 70, 90, 106, 106, 80], 50)
+        self.view.itemSelectionChanged.connect(self.selected)
+        self.view.cellDoubleClicked.connect(lambda *_: self.edit())
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(self.menu)
+        self.detail = label("", "small", True)
+        self.edit_button = button("修改与选轨", self.edit)
+        self.up = button("上移", lambda: self.move(-1))
+        self.down = button("下移", lambda: self.move(1))
+        self.urgent = button("优先完成", self.prioritize)
+        self.more = button("更多…", self.menu)
+        self.pages = QStackedWidget()
+        empty = QWidget()
+        image = label()
+        image.setPixmap(icon("folder", "#348773", 56).pixmap(56, 56))
+        image.setAlignment(Qt.AlignCenter)
+        heading = label("拖入视频或文件夹", "h2")
+        caption = label("自动识别集数、音轨和字幕，导入前可以逐项核对。", "muted")
+        for w in (heading, caption):
+            w.setAlignment(Qt.AlignCenter)
+        empty.setLayout(box(None, image, heading, caption,
+                            box(None, button("选择视频", self.pick_files, "primary"),
+                                button("选择文件夹", self.pick_dir), None), None, vertical=True, gap=16))
+        self.pages.addWidget(empty)
+        listing = QWidget()
+        listing.setLayout(box(self.view, box(self.edit_button, self.up, self.down, self.urgent, self.more, None, gap=7),
+                              self.detail, vertical=True))
+        self.pages.addWidget(listing)
+        heading = box(self.title, self.notices, None, self.archive)
+        container = panel(heading, self.pages, margin=16)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
+        layout.addWidget(self.summary_box)
+        layout.addWidget(container, 1)
+
+    def current(self):
+        index = self.view.currentRow()
+        if 0 <= index < len(self.rows):
+            return self.rows[index]
+        return None
+
+    def selected(self):
+        row = self.current()
+        if not row:
+            return
+        archived = row["pos"] is None
+        self.up.setEnabled(not archived and self.view.currentRow() > 0)
+        self.down.setEnabled(not archived and self.view.currentRow() + 1 < sum(r["pos"] is not None for r in self.rows))
+        self.urgent.setEnabled(not archived)
+        self.urgent.setText("取消优先" if row["urgent"] else "优先完成")
+        review = [j for j in row["jobs"] if j["review"]]
+        done = sum(j["state"] == "done" for j in review)
+        info = [f'条目 #{row["id"]}', format_time(row["duration"]),
+                f'音轨 #{row["track"]}' if row["track"] is not None else "无音轨"]
+        if review:
+            info.append(f"复核 {done}/{len(review)}")
+        if archived:
+            info.append("已移出，资料保留")
+        if row["id"] in self.report["blocked"]:
+            info.append("等待选择字幕处理方式，双击此行设置")
+        if any(j["state"] == "failed" for j in row["jobs"]):
+            info.append("有失败项，可在“更多”中重试")
+        self.detail.setText("   ·   ".join(info))
+
+    def refresh(self, *_):
+        status = worker.status(self.db, archived=self.archive.isChecked())
+        if status == self.report:
+            return
+        current = self.current()
+        self.report = status
+        self.rows = rows = status["items"]
+        active = status["worker"]
+        paused = status["intent"] == "pause"
+        queued = [row for row in rows if row["pos"] is not None]
+        running = next(((row, j) for row in queued for j in row["jobs"] if j["state"] == "running"), None)
+        ready = any(j["state"] in ("running", "pending") for row in queued
+                    if row["id"] not in status["blocked"] for j in row["jobs"])
+        self.pages.setCurrentIndex(int(bool(rows)))
+        self.start.setEnabled(ready and (not active or paused))
+        self.start.setText("继续处理" if paused or status["interrupted"] or status["intent"] == "release" else "开始处理")
+        self.release.setEnabled(active)
+        self.pause.setEnabled(active and not paused)
+        done = sum(all(j["state"] in ("done", "missing") for j in r["jobs"]) for r in queued)
+        self.count.setText(f'{int(status["progress"] * 100)}%')
+        self.progress.setValue(int(status["progress"] * 1000))
+        self.title.setText(f"影片列表   {len(queued)}")
+        total = len(queued)
+        headline = f"已完成 {done} / {total} 项" if total else "尚未加入影片"
+        activity = "按需处理，队列完成后自动释放自管模型。"
+        if status["last_error"]:
+            activity = status["last_error"][:140]
+        elif status["interrupted"]:
+            activity = "上次处理意外中断，继续时会从已保存的位置恢复。"
+        elif active and status["intent"] in ("release", "stop", "quit"):
+            activity = "正在保存进度并释放自管模型…"
+        elif paused:
+            activity = "已请求暂停，当前模型暂时保留。" if active else "已暂停，进度已保存。"
+        elif running:
+            row, job = running
+            name = "听写" if job["kind"] == "asr" else lib.LABELS[job["layer"]]
+            eta = "队列剩余 " + format_time(status["eta"]) if status["eta"] is not None else (
+                "本层剩余 " + format_time(job["eta"]) if "eta" in job else "正在估算剩余时间")
+            activity = f'{row["title"][:26]} · 第 {row["ep"]} 集 · {name}{"复核" if job["review"] else ""}   {eta}'
+        elif status["blocked"]:
+            activity = "有影片等待选择字幕处理方式，其余影片可以先处理。"
+        elif status["failures"]:
+            activity = "部分任务未完成，查看失败摘要后可以从断点重试。"
+        elif total and done == total:
+            activity = "队列已完成，可在影视资料中查阅。"
+        elif total:
+            activity = "已保存当前进度。开始后将复用已完成的记录。"
+        self.summary.setText(headline)
+        self.activity.setText(activity)
+        warnings = []
+        if status["failures"]:
+            warnings.append(f'{len(status["failures"])} 项失败')
+        if status["blocked"]:
+            warnings.append(f'{len(status["blocked"])} 项待选字幕')
+        self.notices.setVisible(bool(warnings))
+        self.notices.setText("  ·  ".join(warnings))
+        view = self.view
+        view.blockSignals(True)
+        view.setUpdatesEnabled(False)
+        view.setRowCount(len(rows))
+        index = 0
+        for i, row in enumerate(rows):
+            if current and row["id"] == current["id"]:
+                index = i
+            prefix = "已移出 · " if row["pos"] is None else "优先 · " if row["urgent"] else ""
+            cell(view, i, 0, prefix + row["title"], data=row["id"])
+            cell(view, i, 1, row["ep"])
+            cell(view, i, 2, lib.LABELS[row["mode"]])
+            for col, layer in enumerate(lib.LAYERS, 3):
+                jobs = [j for j in row["jobs"] if j["layer"] == layer]
+                job = next((j for j in jobs if j["state"] in ("running", "failed", "pending")), jobs[0])
+                state = job["state"]
+                text = lib.LABELS[state]
+                if job["review"]:
+                    text = "复核" + ("中" if state == "running" else text)
+                elif job["kind"] == "asr":
+                    text = "听写" + ("中" if state == "running" else text)
+                elif state == "running" and job["progress"]:
+                    text = f'{int(job["progress"]*100)}%'
+                cell(view, i, col, text, tip=job["error"] or f'已保存 {job["count"]} 条', color=COLORS[state])
+            relevant = [j for j in row["jobs"] if j["state"] != "missing"]
+            span = sum(j["range"][1] - j["range"][0] for j in relevant)
+            progress = sum(j["progress"] * (j["range"][1] - j["range"][0]) for j in relevant)
+            cell(view, i, 6, f"{int(100 * progress / span)}%" if span else "—")
+        if rows:
+            if view.currentRow() != index:
+                view.setCurrentCell(index, 0)
+        view.setUpdatesEnabled(True)
+        view.blockSignals(False)
+        self.selected()
+
+    def run(self):
+        try:
+            worker.start(self.db)
+            self.window.refresh()
+        except Exception as exc:
+            error(self, exc)
+
+    def command(self, action):
+        worker.control(self.db, action)
+        self.window.refresh()
+
+    def pick_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "选择影片", "",
+                     "视频文件 (" + " ".join("*" + f for f in sorted(media.VIDEO)) + ");;所有文件 (*)")
+        self.add(files)
+
+    def pick_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
+        if folder:
+            self.add([folder])
+
+    def add(self, paths):
+        if not paths:
+            return
+        subs = [p for p in paths if Path(p).suffix.lower() in media.TEXT]
+        if len(subs) == len(paths):
+            return self.edit(subs)
+        self.window.message("正在识别影片和轨道…", 0)
+        background(self, lambda: importer.scan(paths), lambda result: self.confirm(result, subs),
+                   self.window.clear_message)
+
+    def confirm(self, result, subs):
+        rows, errors = result
+        if errors:
+            self.window.report("部分文件未能识别", "\n\n".join(errors))
+        if not rows:
+            if not errors:
+                self.window.message("未找到可读视频。")
+            return
+        dialog = importer.ImportDialog(self, rows, subs if len(rows) == 1 else ())
+        if dialog.exec():
+            added, failures = 0, []
+            for row in rows:
+                try:
+                    exists = self.db.execute("SELECT 1 FROM media WHERE path=?", (row["path"],)).fetchone()
+                    lib.enqueue(self.db, **row)
+                    added += int(not exists)
+                except Exception as exc:
+                    failures.append(f'{Path(row["path"]).name} · {exc}')
+            self.refresh()
+            self.window.message(f"已核对 {len(rows)} 项，新增 {added} 项。已有条目沿用此前选择。")
+            if failures:
+                self.window.report("未能加入的影片", "\n".join(failures))
+
+    def edit(self, extra_subs=()):
+        if not self.current():
+            return self.window.message("请先选择要补字幕的影片。")
+        mid = self.current()["id"]
+        row = importer.editable(self.db, mid)
+        previous = row["subs"]
+        dialog = importer.ImportDialog(self, [row], extra_subs)
+        if dialog.exec():
+            try:
+                lib.edit(self.db, mid, title=row["title"], ep=row["ep"], track=row["track"],
+                         mode=row["mode"], subs=row["subs"] if row["subs"] != previous else None)
+                self.refresh()
+            except Exception as exc:
+                error(self, exc)
+
+    def move(self, offset):
+        lib.rearrange(self.db, self.current()["id"], "move", self.view.currentRow() + 1 + offset)
+        self.refresh()
+
+    def prioritize(self):
+        row = self.current()
+        lib.rearrange(self.db, row["id"], "normal" if row["urgent"] else "first")
+        self.refresh()
+
+    def relink(self, mid):
+        path, _ = QFileDialog.getOpenFileName(self, "重新定位同一份原片")
+        if path:
+            self.window.message("正在核实原片内容…", 0)
+            home = self.window.home
+
+            def check():
+                with closing(lib.connect(home)) as db:
+                    lib.relink(db, mid, path)
+            background(self, check, lambda _: self.window.message("原片已重连。"), self.window.clear_message)
+
+    def menu(self, point=None):
+        if not self.current():
+            return
+        row = self.current()
+        mid = row["id"]
+        menu = QMenu(self)
+        menu.addAction("修改与选轨", lambda: self.edit())
+        menu.addAction("重连原片…", lambda: self.relink(mid))
+        menu.addAction("重试失败项", lambda: lib.retry(self.db, mid))
+        rerun = menu.addMenu("重新分析，保留旧版本")
+        for layer in lib.LAYERS:
+            rerun.addAction(lib.LABELS[layer], lambda checked=False, l=layer: lib.reset(self.db, mid, l))
+        rerun.addAction("所有层", lambda: lib.reset(self.db, mid))
+        menu.addSeparator()
+        if row["pos"] is None:
+            menu.addAction("恢复到队列", lambda: lib.rearrange(self.db, mid, "move", len(self.rows)))
+        else:
+            menu.addAction("移出队列，保留资料", lambda: lib.rearrange(self.db, mid, "archive"))
+        where = self.view.viewport().mapToGlobal(point) if point is not None else self.more.mapToGlobal(self.more.rect().bottomLeft())
+        menu.exec(where)
+        self.refresh()
+
+    def show_errors(self):
+        titles = {row["id"]: f'{row["title"]} · 第 {row["ep"]} 集' for row in self.rows}
+        messages = [f'{titles[f["id"]]} · {lib.LABELS[f["layer"]]}\n{f["error"]}' for f in self.report["failures"]]
+        messages.extend(f"{titles[mid]} · 请双击条目选择字幕处理方式。" for mid in self.report["blocked"])
+        self.window.report("待处理项目", "\n\n".join(messages), bool(self.report["failures"]))

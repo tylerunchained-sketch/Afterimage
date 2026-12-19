@@ -19,8 +19,8 @@ PROMPTS = {
         "你在为影视资料库记录按时间排列的独立取样帧。只记录图片直接支持的内容。"
         "分镜头简练记录前后变化，写清构图、外观、位置、视线、短暂表情、动作、物件和环境。静止或重复帧合写。"
         "只描述确实看见的姿态与接触关系。不能把前一帧的物品带入后一帧，切勿补全帧间过程。"
-        "不同镜头的人物用本镜头外观或位置描述，"
-        "不要编号、命名、认定跨镜头身份，不猜动机、对白、因果和声音。"
+        "每次提到人都用本画面的外观或位置，例如「左侧白衣人」。严禁用字母、数字或代号称呼人物。"
+        "不要命名、认定跨镜头身份，不猜动机、对白、因果和声音。"
         "分行写「画面」「画面文字」「标签」。画面文字按原文抄录，看不清标明，不编字。"
         "标签用具体可检索的名词和动作。仅在重新细看能核对重要文字或动作时，另写「需复核」和具体疑点。"),
     "audio": (
@@ -108,6 +108,8 @@ def build_request(spec, kind, start, end, media, review=False):
     prompt = PROMPTS[kind]
     if review:
         prompt += " 本次为独立复核。细分前后变化，明确标出仍不确定的部分。"
+        if kind == "visual":
+            prompt += " 逐镜均使用外观和位置指称人。画面文字逐段抄录，重复行只写一次。"
     if kind == "visual":
         content = [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," +
                     base64.b64encode(data).decode("ascii")}} for _, data in media]
@@ -134,7 +136,7 @@ def build_request(spec, kind, start, end, media, review=False):
     content.append({"type": "text", "text": prompt})
     messages.append({"role": "user", "content": content})
     return {"model": spec["model"], "messages": messages,
-            "temperature": 0, "max_tokens": spec.get("max_tokens", 480 if kind == "visual" else 300),
+            "temperature": 0, "max_tokens": spec.get("max_tokens", (1200 if review else 896) if kind == "visual" else 300),
             **spec.get("options", {}), **extra}
 
 

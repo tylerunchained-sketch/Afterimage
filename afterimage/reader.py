@@ -86,6 +86,8 @@ def _present(db, row, detail, low=0., high=math.inf):
               "layer": row["layer"], "start": row["start"], "end": row["end"], "text": row["brief"]}
     if row["parent"]:
         result.update(review=True, first_version=row["parent"], reason=row["reason"])
+    if row["layer"] == "visual":
+        result["text"] = lib.local_people(result["text"])
     if row["start"] < low or row["end"] > high:
         result["overlaps_edge"] = True
     if row["kind"] in ("asr", "text"):
