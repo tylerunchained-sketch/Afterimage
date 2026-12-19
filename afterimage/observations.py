@@ -3,7 +3,8 @@ import re
 
 from .library import local_people
 
-_HEADER = re.compile(r"^[#*「【\s-]*(画面文字|画面|标签|需复核|推测|猜测)[」】* \t]*(?:[：:][ \t*]*|$)")
+_HEADER = re.compile(r"^[#*「【\s-]*(画面文字|画面|标签|需复核|推测|猜测)[」】* \t]*(?:[：:][ \t*]*|$|(?<=[」】]))")
+_SHOT = re.compile(r"^(?:[-* ]*镜头[一二三四五六七八九十\d]|图\d+|[\[【]?\d+(?:[.:]\d+)*(?:秒|s| *[-–—]))")
 _GUESS = re.compile(r"可能是|疑似|似乎是|好像是|看起来像|推测|猜测|应该是|或许是|无法确认是否|不确定是否")
 UNCERTAIN = "有推测，仅保留在模型原文中"
 
@@ -13,12 +14,18 @@ def visual_text(raw):
     sections = []
     mode = "画面"
     guessed = False
+    raw = re.sub(r"</(画面文字|画面|标签|需复核)>", "\n", raw)
+    raw = re.sub(r"<(画面文字|画面|标签|需复核)>", r"\n\1：", raw)
+    raw = re.sub(r"(?<=[。！？])\s*(标签[：:]|需复核[：:])", r"\n\1", raw)
     for line in raw.splitlines():
         line = line.strip()
         if heading := _HEADER.match(line):
             mode, line = heading[1], line[heading.end():].strip()
             if mode != "标签":
                 sections.append((mode, []))
+        elif mode == "标签" and _SHOT.match(line):
+            mode = "画面"
+            sections.append((mode, []))
         if not line or mode in ("标签", "需复核"):
             continue
         if mode in ("猜测", "推测"):

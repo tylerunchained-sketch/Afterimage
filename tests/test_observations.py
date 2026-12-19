@@ -1,11 +1,30 @@
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from afterimage import library as lib, pipeline, reader
+from afterimage import library as lib, pipeline, reader, sampling
 from afterimage.observations import UNCERTAIN, visual_text
 from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_full_hd_review_keeps_every_sample_and_gapless_time(self):
+        params = sampling.profile("standard", "visual", review=True)
+        samples = [sampling.Sample(i / 2, SimpleNamespace(width=1920, height=1080), 0.) for i in range(7)]
+        with (patch.object(sampling, "visual_windows", return_value=[(0, 3.5, samples, [])]),
+              patch.object(sampling, "jpeg", return_value=b"fixture")):
+            groups = list(pipeline.windows({"info": "{}", "path": "generated"}, "visual",
+                                           params, lambda: None, 0, 3.5))
+        self.assertEqual([t for _, _, images, _ in groups for t, _ in images], [s.time for s in samples])
+        self.assertTrue(all(0 < len(images) <= 3 for _, _, images, _ in groups))
+        self.assertEqual([group[0] for group in groups] + [3.5], [0] + [group[1] for group in groups])
+        self.assertTrue(all(a <= t < b for a, b, images, _ in groups for t, _ in images))
+
+    def test_multiple_formats_keep_subsequent_shots_and_real_label_text(self):
+        raw = ("<画面>瓶身有蓝色标签。</画面><标签>想象地点</标签>\n"
+               "画面文字：WATER。标签：饮料店\n"
+               "0.500秒：瓶子转动。\n「标签」补写物件\n镜头二：手指抬起。")
+        self.assertEqual(visual_text(raw), ("瓶身有蓝色标签。\n画面文字：WATER。\n0.500秒：瓶子转动。\n镜头二：手指抬起。", False))
+
     def test_preferred_review_preserves_history_and_scope(self):
         mid = self.add(self.film(audio=False))
         lib.put(self.db, "intent", "run")
