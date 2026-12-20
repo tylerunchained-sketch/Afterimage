@@ -24,23 +24,25 @@ def _latest(entry, scope, boundary=None):
                                         else x["requires"][1]), default=None)
 
 
-def visible(db, scope, mid=None):
+def visible(db, scope, mid=None, *, include_exclusions=False):
     """Filter before search, totals and name suggestions. No saved viewing cursor is consulted."""
     rows = db.execute("""SELECT ep,json_extract(info,'$.annotations') FROM media
         WHERE title=? AND ep<=? AND (? IS NULL OR id=?) AND json_type(info,'$.annotations')='object'""",
                       (scope.title, scope.episode, mid, mid))
+    fields = ("characters", "exclusions") if include_exclusions else ("characters",)
     result = {}
     for ep, payload in rows:
         for ref, entry in json.loads(payload).items():
             if scope.at is not None and ep == scope.episode and entry["end"] > scope.at:
                 continue
             check = _latest(entry, scope)
-            roles = [x for x in entry.get("characters", []) if _allowed(scope, x) and not x.get("withdrawn")]
             info = {}
             if check and check["state"] != "open":
                 info["user_check"] = check
-            if roles:
-                info["characters"] = roles
+            for field in fields:
+                roles = [x for x in entry.get(field, ()) if _allowed(scope, x) and not x.get("withdrawn")]
+                if roles:
+                    info[field] = roles
             if info:
                 result[ref] = info
     return result
@@ -105,7 +107,7 @@ def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None
     return _append(db, scope, ref, save)
 
 
-def mark(db, scope, ref, name, at, x, y, *, visible_from=None):
+def mark(db, scope, ref, name, at, x, y, *, visible_from=None, exclude=False):
     """An explicit user label for this image and point only. Never transfer it to another frame."""
     name = name.strip()
     if not name or not (0 <= x <= 1 and 0 <= y <= 1):
@@ -115,8 +117,10 @@ def mark(db, scope, ref, name, at, x, y, *, visible_from=None):
         if layer != "visual" or not db.execute(
                 "SELECT 1 FROM frames WHERE version=? AND n=? AND at=?", (version, n, at)).fetchone():
             raise ValueError("只能标记这条画面观察所用的关键帧")
-        roles = entry.setdefault("characters", [])
+        roles = entry.setdefault("exclusions" if exclude else "characters", [])
         role = {"name": name, "at": at, "x": x, "y": y, "requires": visibility(scope, visible_from)}
+        if exclude:
+            role["excluded"] = True
         for existing in roles:
             if not existing.get("withdrawn") and all(existing[k] == v for k, v in role.items()):
                 return existing
@@ -128,20 +132,21 @@ def mark(db, scope, ref, name, at, x, y, *, visible_from=None):
 
 def withdraw(db, scope, ref, key):
     def undo(entry, *_):
-        for role in entry.get("characters", []):
-            if role["key"] == key and _allowed(scope, role) and not role.get("withdrawn"):
-                role["withdrawn"] = True
-                return {"withdrawn": key}
+        for field in ("characters", "exclusions"):
+            for role in entry.get(field, ()):
+                if role["key"] == key and _allowed(scope, role) and not role.get("withdrawn"):
+                    role["withdrawn"] = True
+                    return {"withdrawn": key}
         raise ValueError("当前范围内找不到这条标记")
     return _append(db, scope, ref, undo)
 
 
-def gallery(db, scope, name=None):
-    """Keep every confirmed angle, including stills from an older analysis of the same source."""
+def gallery(db, scope, name=None, *, excluded=False):
+    """Show one kind of judgement at a time, including stills from older analyses."""
     from .reader import _ref
     out = defaultdict(list)
-    for ref, data in visible(db, scope).items():
-        for role in data.get("characters", ()):
+    for ref, data in visible(db, scope, include_exclusions=excluded).items():
+        for role in data.get("exclusions" if excluded else "characters", ()):
             if name and name != role["name"]:
                 continue
             row = db.execute("""SELECT f.file,m.id,m.ep FROM frames f JOIN runs r USING(version)

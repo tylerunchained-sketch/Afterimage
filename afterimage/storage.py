@@ -62,6 +62,7 @@ def _fingerprint(db, selection):
                 for entry in json.loads(row["info"]).get("annotations", {}).values():
                     counts["user_checks"] += len(entry.get("checks", ()))
                     counts["character_marks"] += len(entry.get("characters", ()))
+                    counts["character_marks"] += len(entry.get("exclusions", ()))
     return digest.hexdigest(), counts, files
 
 

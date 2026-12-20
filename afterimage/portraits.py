@@ -12,12 +12,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import library as lib
 from . import portrait_index as index
-from . import reader
+from . import portrait_choices, portrait_match, reader
+from .portrait_match import Hit, LEVELS
 from .observations import brief
 
-# Cosine similarity thresholds, not probabilities. Low-confidence hits need opt-in.
-LEVELS = {"animation": (.60, .50), "live": (.36, .30)}
-MARGIN = .05
 _LINE = re.compile(r"^[-* \[【]*图\s*(\d{1,5})(?:\s*[-—–至~]\s*图?\s*(\d{1,5}))?(?!\d)")
 
 
@@ -28,93 +26,6 @@ def _excerpt(text, pick):
         if hit and int(hit[1]) <= pick <= int(hit[2] or hit[1]):
             return "numbered", brief(line)
     return "record", brief(text)
-
-
-def _inside(point, region):
-    return region[0] <= point["x"] <= region[2] and region[1] <= point["y"] <= region[3]
-
-
-def _collect(db, scope, kind, marks, filters):
-    # A mark is usable only if its point selects exactly one region on that exact image.
-    # Ignore ambiguous points and contradictory names. Never snap to the nearest head.
-    gallery = defaultdict(list)
-    targets = []
-    counts = {"frames": 0, "indexed": 0, "damaged": 0}
-    modes = [mode for mode in index.PROFILES if not kind or kind == mode] if index.available(db) else []
-    profiles = [index.PROFILES[mode][0] for mode in modes]
-    for frame in index.frames(db, scope, marked=marks, profiles=profiles, **filters):
-        ref, at = frame["ref"], frame["at"]
-        labels = marks.get(ref, {}).get(at, ())
-        if frame["target"]:
-            counts["frames"] += 1
-        found = False
-        for pos, mode in enumerate(modes):
-            data = frame.pop(f"data{pos}")
-            if data is None:
-                continue
-            try:
-                regions = index.unpack(data, index.PROFILES[mode][1])
-            except ValueError:
-                counts["damaged"] += int(frame["target"])
-                continue
-            found = True
-            occupied = defaultdict(set)
-            for mark in labels:
-                matches = [i for i, box in enumerate(regions) if _inside(mark, box)]
-                if len(matches) == 1:
-                    occupied[matches[0]].add(mark["name"])
-            for i, names in occupied.items():
-                if len(names) == 1:
-                    gallery[mode, next(iter(names))].append(regions[i, 5:])
-            if frame["target"]:
-                targets.append((frame, mode, regions, occupied, labels))
-        counts["indexed"] += int(found and frame["target"])
-    return {k: np.stack(v) for k, v in gallery.items()}, targets, counts
-
-
-def _scores(regions, gallery, mode, name):
-    """Compare all confirmed angles. Runner-up names compete even for a single-name search."""
-    other = np.full(len(regions), -1.)
-    chosen = None
-    for (profile, role), examples in gallery.items():
-        if profile != mode:
-            continue
-        sims = regions[:, 5:] @ examples.T
-        if len(examples) == 1:
-            score = sims[:, 0]
-        else:
-            score = .8 * sims.max(axis=1) + .2 * sims.mean(axis=1)
-        if role == name:
-            chosen = score
-        else:
-            other = np.maximum(other, score)
-    return chosen, other
-
-
-def _matches(mode, regions, gallery, occupied, labels, name, wider):
-    if not len(regions):
-        return
-    if not name:
-        for i, box in enumerate(regions):
-            if i not in occupied:
-                # Favour a clear, well-framed portrait over tiny heads and extreme crops.
-                size = math.sqrt(float((box[2]-box[0])*(box[3]-box[1])))
-                quality = float(box[4]) * min(1., size/.23, .55/size)
-                yield i, quality, "unlabelled"
-        return
-    if any(mark["name"] == name for mark in labels):
-        return
-    scores, other = _scores(regions, gallery, mode, name)
-    if scores is None:
-        return
-    best = int(scores.argmax())
-    score = float(scores[best])
-    high, low = LEVELS[mode]
-    if best in occupied or score < (low if wider else high) or score - other[best] < MARGIN:
-        return
-    if len(scores) > 1 and score - np.partition(scores, -2)[-2] < MARGIN:
-        return
-    yield best, score, "similar" if score >= high else "weak"
 
 
 def _cues(db, scope, cue, filters):
@@ -156,58 +67,138 @@ def _diverse(candidates, stop):
         choice = candidates[i]
         selected.append(choice)
         values[i] = -np.inf
-        _, _, mode, region, *_ = choice
+        _, hit, _ = choice
+        mode, region = hit.view.mode, hit.region
         if mode not in previous:
-            ids = np.array([j for j, c in enumerate(candidates) if c[2] == mode])
-            previous[mode] = ids, np.stack([candidates[j][3][5:] for j in ids])
+            ids = np.array([j for j, c in enumerate(candidates) if c[1].view.mode == mode])
+            previous[mode] = ids, np.stack([candidates[j][1].region[5:] for j in ids])
         ids, matrix = previous[mode]
         sims = np.einsum("ij,j->i", matrix, region[5:])
         values[ids] -= np.maximum(0., sims - LEVELS[mode][1]) * 1.8
     return selected
 
 
+def _browse(pictures):
+    # Favour a clear, well-framed portrait over tiny heads and extreme crops.
+    for pic in pictures:
+        for view in (pic.head, pic.body):
+            if view is None:
+                continue
+            for i, box in enumerate(view.regions):
+                if i in view.marked or i in view.ambiguous or view is pic.body and i in view.partners:
+                    continue
+                size = math.sqrt(float((box[2]-box[0])*(box[3]-box[1])))
+                quality = float(box[4]) * min(1., size/.23, .55/size)
+                if view is pic.body:
+                    quality *= .60
+                yield quality, Hit(view, i, quality, "unlabelled")
+
+
+def _matches(pictures, name):
+    """Preserve each detector's motion sequence through a partial model change."""
+    if not any(pic.alternatives for pic in pictures):
+        hits = [portrait_match.direct(pic, name) for pic in pictures]
+        portrait_choices.continuity(pictures, hits, name)
+        return pictures, hits
+    groups = defaultdict(list)
+    for pos, pic in enumerate(pictures):
+        for item in (pic, *pic.alternatives):
+            groups[item.head.mode].append((pos, item))
+    chosen, matches = pictures.copy(), [None] * len(pictures)
+    for group in groups.values():
+        series = [pic for _, pic in group]
+        hits = [portrait_match.direct(pic, name) for pic in series]
+        portrait_choices.continuity(series, hits, name)
+        for (pos, pic), hit in zip(group, hits, strict=True):
+            if not hit:
+                continue
+            old = matches[pos]
+            if old is None or (_priority(hit), pic is pictures[pos]) > (_priority(old), chosen[pos] is pictures[pos]):
+                chosen[pos], matches[pos] = pic, hit
+    return chosen, matches
+
+
+def _named(pictures, name, wider, suggest, leads):
+    pictures, hits = _matches(pictures, name)
+    if suggest:
+        yield from portrait_choices.suggest(pictures, hits, name)
+        return
+    for hit in hits:
+        if hit is None:
+            continue
+        if leads:
+            if hit.primary:
+                continue
+        elif not hit.primary and not (wider and hit.status == "weak"):
+            continue
+        yield hit.value, hit
+
+
+def _priority(hit):
+    """Pick a clear anchor over a nearby guess in the same record."""
+    if hit.details.get("strength") == "strong":
+        return 5
+    if hit.status == "similar":
+        return 4
+    if hit.primary:
+        return 3
+    if hit.status == "weak":
+        return 2
+    return int(hit.i >= 0)
+
+
 def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., end=None, words=None, cue=None,
-         limit=8, offset=0, wider=False, all_frames=False, out=None):
-    if (limit < 1 or offset < 0 or kind and kind not in LEVELS or wider and not name
+         limit=8, offset=0, wider=False, all_frames=False, out=None, suggest=False, leads=False, neighbors=False):
+    if neighbors and out is None:
+        raise ValueError("--neighbors 需要和 --out 一起使用")
+    if (limit < 1 or offset < 0 or kind and kind not in index.PROFILES
+            or sum((wider, suggest, leads)) > 1 or (wider or suggest or leads) and not name
             or any(v is not None and not v.strip() for v in (name, cue, words))):
-        raise ValueError("请检查名字、检索词、类型和分页。扩大范围需要提供角色名。")
+        raise ValueError("请检查名字、检索词、类型和分页。扩大、补图、找弱线索需指定名字，三者只选一种。")
     filters = {"episodes": episodes, "mid": mid, "start": start, "end": end}
     marks = index.references(db, scope)
-    gallery, targets, counts = _collect(db, scope, kind, marks, filters)
+    pictures, positive, negative, refs, counts = portrait_match.collect(
+        db, scope, kind, marks, filters, motion=bool(name), name=name)
+    if name:
+        portrait_match.compare(pictures, positive, negative, name)
     cues = _cues(db, scope, cue, filters) if cue else {}
-    ranks = {}
+    ranks, word_hits = {}, []
     if words:
         from .cinema import find as shots
-        ranks = {item["ref"]: i for i, item in enumerate(
-            shots(db, scope, words, limit=None, **filters)["items"])}
+        word_hits = shots(db, scope, words, limit=None, **filters)["items"]
+        ranks = {item["ref"]: i for i, item in enumerate(word_hits)}
     best = {}
-    for frame, mode, regions, occupied, labels in targets:
+    results = _named(pictures, name, wider, suggest, leads) if name else _browse(pictures)
+    for score, hit in results:
+        frame = hit.view.frame
         ref = frame["ref"]
         if words and ref not in ranks:
             continue
         nearby, weight = _nearby(frame, cues) if cue else (None, 0.)
         if cue and not nearby:
             continue
-        for i, value, status in _matches(mode, regions, gallery, occupied, labels, name, wider):
-            rank = value + weight + (.35/(1+ranks[ref]/4) if words else 0.)
-            # A discussion needs distinct moments, not a page of consecutive stills.
-            key = ref if name and not all_frames else (ref, frame["at"], mode, i)
-            if key not in best or rank > best[key][0]:
-                best[key] = (rank, frame, mode, regions[i], status, value, nearby)
+        relevance = weight + (.35/(1+ranks[ref]/4) if words else 0.)
+        # Cue and word relevance come first when explicitly requested. Motion
+        # scores and face cosine values must never compete on a common scale.
+        rank = (relevance, _priority(hit), score) if name and not suggest else score + relevance
+        key = ref if name and not all_frames else (ref, frame["at"], hit.view.mode, hit.i)
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, hit, nearby)
     stop = offset + limit
-    if name:
-        choices = sorted(best.values(), key=lambda c: -c[0])[:stop]
+    if name and not suggest:
+        choices = sorted(best.values(), key=lambda c: c[0], reverse=True)[:stop]
     else:
         choices = _diverse(list(best.values()), stop)
     items = []
-    for _, frame, mode, region, status, value, nearby in choices[offset:]:
+    for _, hit, nearby in choices[offset:]:
+        frame, mode, region = hit.view.frame, hit.view.mode, hit.region
         record = reader.visual_record(db, scope, frame["ref"])
         box = [round(float(v), 6) for v in region[:4]]
         point = [round((box[i]+box[i+2])/2, 6) for i in (0, 1)]
         pick = next(i for i, f in enumerate(record["frames"], 1) if f["at"] == frame["at"])
         excerpt, text = _excerpt(record["evidence"]["visible"], pick)
         item = {"ref": frame["ref"], "id": frame["id"], "episode": frame["ep"], "at": frame["at"],
-                "pick": pick, "point": point, "box": box, "kind": mode, "status": status,
+                "pick": pick, "point": point, "box": box, "kind": mode, "status": hit.status,
                 "excerpt": excerpt, "text": text}
         if record.get("flags"):
             item["flags"] = record["flags"]
@@ -216,16 +207,44 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
         if record["start"] < start or end is not None and record["end"] > end:
             item["overlaps_edge"] = True
         if name:
-            item["similarity"] = round(value, 4)
+            item.update({k: v for k, v in hit.details.items() if k != "estimate"})
+            if "anchor" in item:
+                anchor = item["anchor"]
+                anchor["pick"] = next(i for i, f in enumerate(record["frames"], 1) if f["at"] == anchor["at"])
+            if hit.status != "continuity" and hit.view.scores is not None:
+                item["similarity"] = round(hit.value, 4)
         if nearby:
             item["subtitle"] = nearby
         items.append(item)
     result = dict(items=items, next_offset=stop if len(best) > stop else None, **counts,
-                  notice="只供定位，未确认身份。优先摘录对应图号，否则摘录整条开头。图号可能有误，动作未必属于框中对象。字幕可能指向画外。")
+                  notice="只供定位。外观称呼可能仍指同一人，未命中不能证明缺席。摘录可能跨图，须核对动作主体与切镜。字幕可能指向画外。")
     if name:
-        result["references"] = sum(len(v) for (_, key), v in gallery.items() if key == name)
+        result["references"] = len(refs.get(name, ()))
+        result["reference_use"] = portrait_match.reference_use(name, marks, refs, positive)
+        if result["references"] and len(refs) == 1:
+            result["notice"] += " 当前只有一个角色可比对，留意相似造型。可先核对一张建议补图。"
+        if suggest:
+            result["notice"] += " 补图收益是估计值。只保存明确确认或明确排除的位置，未勾选的不处理。"
+        if leads:
+            result["notice"] += " 此页仅列需回看的弱线索，不能据此点名。"
+        if words and not cue and not suggest and not leads:
+            # Preserve an independent route to the action when the actor was not recognised.
+            # Never attach a name, box, or artificial point to a text-only observation.
+            taken = {hit.view.frame["ref"] for _, hit, _ in best.values()}
+            taken.update(ref for ref, frames in marks.items() for at, labels in frames.items()
+                         if at >= start and (end is None or at < end)
+                         if any(not m.get("excluded") and m["name"] == name for m in labels))
+            other = [x for x in word_hits if x["ref"] not in taken]
+            keys = ("ref", "id", "episode", "start", "end", "text", "flags", "user_check", "overlaps_edge")
+            result["unresolved"] = [{k: x[k] for k in keys if k in x} for x in other[offset:stop]]
+            result["unresolved_next_offset"] = stop if len(other) > stop else None
+            if result["unresolved"]:
+                result["notice"] += " unresolved 仅匹配画面词，身份未知。必要时看图，不能凭称呼判为另一人。"
+
     if out is not None and items:
-        jpeg = sheet(db, scope, items)
+        jpeg = sheet(db, scope, items, neighbors=neighbors, start=start, end=end)
+        if neighbors:
+            result["notice"] += " 每行只核对中间编号框。左右是同一记录内未见切镜提示的前后取样，不保证同人。"
         with Path(out).open("xb") as file:
             file.write(jpeg)
         result["path"] = str(Path(out).resolve())
@@ -243,26 +262,55 @@ def picture(db, scope, item):
     return Image.open(BytesIO(data)).convert("RGB")
 
 
-def sheet(db, scope, items):
+def _cells(db, scope, items, neighbors, start, end):
+    for i, item in enumerate(items):
+        if not neighbors:
+            yield i, item, i+1
+            continue
+        record = reader.visual_record(db, scope, item["ref"])
+        for delta in (-1, 0, 1):
+            cell = i*3+1+delta
+            if delta == 0:
+                yield cell, item, i+1
+                continue
+            j = item["pick"]-1 + delta
+            if not 0 <= j < len(record["frames"]):
+                continue
+            at = record["frames"][j]["at"]
+            lo, hi = sorted((item["at"], at))
+            if (lo < max(start, record["start"]) or hi >= record["end"] or end is not None and hi >= end
+                    or any(lo < t <= hi for t in record["evidence"].get("cuts", ()))):
+                continue
+            yield cell, {**item, "at": at}, None
+
+
+def sheet(db, scope, items, *, neighbors=False, start=0., end=None):
     width, height = 308, 212
-    cols = min(4, len(items))
-    rows = math.ceil(len(items)/cols)
+    cols = 3 if neighbors else min(4, len(items))
+    rows = len(items) if neighbors else math.ceil(len(items)/cols)
     if height * rows > 65500:
         raise ValueError("图片太高，请分几页查看")
     result = Image.new("RGB", (width*cols, height*rows), "#132435")
     draw = ImageDraw.Draw(result)
     font = ImageFont.load_default(size=17)
-    for i, item in enumerate(items):
-        photo = picture(db, scope, item)
+    for i, item, number in _cells(db, scope, items, neighbors, start, end):
+        try:
+            photo = picture(db, scope, item)
+        except (OSError, ValueError):
+            if number is not None:
+                raise
+            continue
         photo = ImageOps.contain(photo, (width-6, height-34))
         x, y = i % cols * width, i // cols * height
         left, top = x+(width-photo.width)//2, y+(height-30-photo.height)//2
         result.paste(photo, (left, top))
-        a, b, c, d = item["box"]
-        draw.rectangle((left+a*photo.width, top+b*photo.height, left+c*photo.width, top+d*photo.height),
-                       width=2, outline="#ffda75")
-        draw.text((x+10, y+height-26), f'{i+1}    EP {item["episode"]}    {lib.stamp(item["at"])}',
-                  font=font, fill="#f3faf9")
+        if number is not None:
+            a, b, c, d = item["box"]
+            draw.rectangle((left+a*photo.width, top+b*photo.height, left+c*photo.width, top+d*photo.height),
+                           width=2, outline="#ffda75")
+        caption = f'{number}    EP {item["episode"]}    ' if number else ""
+        draw.text((x+10, y+height-26), caption + lib.stamp(item["at"]),
+                  font=font, fill="#ffda75" if number else "#bbcad8")
     buf = BytesIO()
     result.save(buf, "JPEG", quality=92)
     return buf.getvalue()

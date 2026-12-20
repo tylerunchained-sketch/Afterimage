@@ -6,7 +6,6 @@ from io import BytesIO
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QLineEdit,
@@ -18,10 +17,12 @@ from PySide6.QtWidgets import (
 from . import annotations as user
 from . import library as lib
 from . import portraits
-from .characters import Frame, tagged, visibility_field
+from .characters import Frame, confirm_exclusion, tagged, visibility_field
 from .ui import background, box, button, combo, error, label, panel
 
 PAGE = 12
+HINTS = {"similar": "相似图", "weak": "相似依据较弱", "suggestion": "建议补图",
+         "appearance": "身体外观待核对", "continuity": "相邻画面待核对"}
 
 
 def _page(home, scope, params):
@@ -59,11 +60,11 @@ class PortraitBrowser(QDialog):
         self.name.setInsertPolicy(QComboBox.NoInsert)
         self.name.lineEdit().setPlaceholderText("输入名字或选已有名字")
         for name in user.gallery(page.db, self.scope):
-            self.gallery.addItem("找相似图 · " + name, name)
+            self.gallery.addItem("按角色查找 · " + name, name)
             self.name.addItem(name)
         self.name.setCurrentIndex(-1)
         self.gallery.setMaximumWidth(235)
-        self.name.setMinimumWidth(155)
+        self.name.setMinimumWidth(110)
         self.name.setMaximumWidth(230)
         self.cue = QLineEdit()
         self.cue.setPlaceholderText("字幕中的称呼")
@@ -72,9 +73,11 @@ class PortraitBrowser(QDialog):
         for control in (self.cue, self.words):
             control.setClearButtonEnabled(True)
             control.returnPressed.connect(self.search)
-        self.wider = QCheckBox("扩大范围")
-        self.wider.setToolTip("按参考图查找时，额外列出相似依据较弱的图片")
-        self.wider.setEnabled(False)
+        self.method = combo([("找相似图", None), ("扩大范围", "wider"),
+                             ("建议补图", "suggest"), ("找弱线索", "leads")])
+        self.method.setToolTip("选择角色后可扩大相似范围、优先看有助补充参考的图，或查找更弱的线索。")
+        self.method.setEnabled(False)
+        self.method.activated.connect(self.mode)
         self.gallery.activated.connect(self.mode)
         self.go = button("查找", self.search, "primary")
         self.grid = QListWidget()
@@ -83,40 +86,44 @@ class PortraitBrowser(QDialog):
         self.grid.setResizeMode(QListView.Adjust)
         self.grid.setIconSize(QSize(112, 84))
         self.grid.setGridSize(QSize(146, 118))
-        self.grid.setMinimumWidth(362)
+        self.grid.setMinimumWidth(310)
         self.grid.currentRowChanged.connect(self.preview)
-        self.grid.itemChanged.connect(self.update_count)
+        self.grid.itemChanged.connect(self.check_changed)
         self.back = button("上一页", lambda: self.load(self.offset-PAGE), "link")
         self.next = button("下一页", lambda: self.load(self.offset+PAGE), "link")
         self.status = label("", "muted", True)
         self.photo = Frame(True)
         self.photo.picked.connect(self.reposition)
-        self.photo.setToolTip("点击图中其他位置可调整金圈并勾选本图。确认后才会记住。")
+        self.photo.setToolTip("点击图中其他位置可调整金圈并勾选本图。确认或排除后才会保存。")
         self.caption = label("", "muted", True)
         self.caption.setMinimumHeight(45)
         self.visible_from = visibility_field(self.scope)
         self.save = button("确认勾选", self.confirm, "primary")
+        self.exclude = button("排除勾选…", lambda: self.confirm(exclude=True))
+        self.exclude.setToolTip("明确指出勾选图中金圈所指的对象不是所填角色，可撤回。")
         self.open = button("回看这一刻", self.locate)
-        self.note = label("只勾选同一个角色。点击大图可调整位置并勾选，换页前确认名字。", "small", True)
-        filters = box(self.gallery, self.cue, self.words, self.wider, self.go)
+        self.reject_one = button("排除这张", self.toggle_negative, "link")
+        self.reject_one.setToolTip("将当前金圈列入待排除，和勾选的参考一起保存。再点一次取消。")
+        self.note = label("点击大图可调整金圈并勾选。没把握就留空，换页前请先保存。", "small", True)
+        filters = box(self.gallery, self.method, self.cue, self.words, self.go)
         left = panel(box(label("候选画面", "h2"), None, self.back, self.next), self.grid, self.status, margin=12)
-        right = panel(box(label("核对位置", "h2"), None, self.open), self.photo, self.caption,
-                      box(label("角色名"), self.name, None, self.save),
-                      box(label("名字最早可见"), self.visible_from, None), self.note, margin=14)
+        right = panel(box(label("核对位置", "h2"), None, self.reject_one, self.open), self.photo, self.caption,
+                      box(label("角色名"), self.name, self.save, self.exclude, gap=6),
+                      box(label("名字最早可见"), self.visible_from, None), self.note, margin=12, gap=8)
         body = box(left, right)
         body.setStretch(0, 5)
         body.setStretch(1, 4)
         layout = box(filters, body, vertical=True)
         layout.setContentsMargins(16, 16, 16, 16)
         self.setLayout(layout)
-        self.resize(1080, 670)
+        self.resize(QSize(1080, 670).boundedTo(self.screen().availableSize()))
         self.search()
 
     def mode(self):
         name = self.gallery.currentData()
-        self.wider.setEnabled(bool(name))
         if not name:
-            self.wider.setChecked(False)
+            self.method.setCurrentIndex(0)
+        self.method.setEnabled(bool(name))
         self.name.setCurrentText(name or "")
         self.search()
 
@@ -126,26 +133,34 @@ class PortraitBrowser(QDialog):
     def load(self, offset):
         if not self.go.isEnabled():
             return
+        self.grid.clear()
+        self.items, self.pictures = [], []
+        self.preview(-1)
+        self.update_count()
+        self.back.setEnabled(False)
+        self.next.setEnabled(False)
+        self.status.clear()
         try:
             filters = self.page.time_filters()
         except ValueError as exc:
             error(self, exc)
             return
-        params = {**filters, "offset": offset, "name": self.gallery.currentData(),
-                  "wider": self.wider.isChecked(), "cue": self.cue.text().strip() or None,
+        name = self.gallery.currentData()
+        params = {**filters, "offset": offset, "name": name, "cue": self.cue.text().strip() or None,
                   "words": self.words.text().strip() or None}
+        if name and (method := self.method.currentData()):
+            params[method] = True
         self.offset = offset
-        self.grid.clear()
-        self.items, self.pictures = [], []
-        self.preview(-1)
         self.status.setText("正在查找已保存的图片…")
-        for control in (self.go, self.back, self.next, self.gallery, self.save):
+        controls = (self.go, self.gallery, self.cue, self.words)
+        for control in (*controls, self.method):
             control.setEnabled(False)
         home, scope = self.home, self.scope
 
         def ready():
-            self.go.setEnabled(True)
-            self.gallery.setEnabled(True)
+            for control in controls:
+                control.setEnabled(True)
+            self.method.setEnabled(bool(name))
             self.status.clear()
 
         background(self, lambda: _page(home, scope, params), self.show_results, ready)
@@ -155,7 +170,7 @@ class PortraitBrowser(QDialog):
             self.reject()
             return
         result, self.pictures = data
-        self.items = result["items"]
+        self.items = [dict(item) for item in result["items"]]
         for row, pictures in zip(self.items, self.pictures, strict=True):
             pix = QPixmap()
             if pictures:
@@ -163,7 +178,11 @@ class PortraitBrowser(QDialog):
             icon = QIcon(pix)
             if pictures:
                 icon.addPixmap(pix, QIcon.Selected)
-            entry = QListWidgetItem(icon, f'{row["episode"]} · {lib.stamp(row["at"])[:-4]}')
+            title = f'{row["episode"]} · {lib.stamp(row["at"])[:-4]}'
+            if row.get("gain"):
+                title += f'  +{row["gain"]}'
+            entry = QListWidgetItem(icon, title)
+            entry.setToolTip(row.get("reason") or HINTS.get(row["status"], "待确认"))
             if pictures:
                 entry.setCheckState(Qt.Unchecked)
             else:
@@ -177,7 +196,7 @@ class PortraitBrowser(QDialog):
         if not result["frames"]:
             text = "所选范围内没有可用取样图。"
         elif result["damaged"]:
-            text += "。有外观数据损坏，请让本地 Agent 重新运行 index-portraits 修复。"
+            text += "。有索引损坏，请让本地 Agent 按原有身体、运动等选项重跑 index-portraits 修复。"
         elif not result["indexed"]:
             text = "还没有外观索引。请让本地 Agent 为这部作品运行 index-portraits。手动标角色仍可用。"
         elif result.get("references") == 0:
@@ -187,7 +206,15 @@ class PortraitBrowser(QDialog):
         elif not all(self.pictures):
             text += "。部分图片不可读，请检查资料盘。"
         else:
-            text += "。这是相似或邻近画面，身份待确认。"
+            text += "。候选图的身份均待确认。"
+        if result.get("unresolved"):
+            text += " 另有仅匹配画面词的记录，可在分镜搜索中按动作查找。"
+        use = result.get("reference_use", {})
+        if use.get("unused") or use.get("body_only") or use.get("check_angles"):
+            text += (f' 参考图中，头部可用 {use["head"]} 张，仅身体 {use["body_only"]} 张，'
+                     f'未匹配 {use["unused"]} 张。')
+            if use.get("check_angles"):
+                text += "有角度差别很大，可在「角色参考」核对位置。"
         self.status.setText(text)
         self.update_count()
 
@@ -198,19 +225,31 @@ class PortraitBrowser(QDialog):
         self.caption.setToolTip("")
         valid = 0 <= i < len(self.items) and bool(self.pictures[i])
         self.open.setEnabled(valid)
+        self.reject_one.setEnabled(valid)
+        self.reject_one.setVisible(bool(self.gallery.currentData()))
+        self.reject_one.setText("取消排除" if valid and self.items[i].get("negative") else "排除这张")
         if valid:
             row = self.items[i]
             self.photo.image.loadFromData(self.pictures[i][0])
             self.photo.point = row["point"]
-            hint = "相似依据较弱" if row["status"] == "weak" else "待确认"
-            guide = "金圈没对准？点击图中想记住的位置，确认后才会保存。"
+            hint = HINTS.get(row["status"], "待确认")
+            guide = row.get("reason") or ""
+            if row.get("gain"):
+                hint += f' · 预计可多查 {row["gain"]} 条'
             if row.get("adjusted"):
                 hint = "已调整位置"
+                guide = ""
+            if row.get("negative"):
+                hint = "待排除"
+                guide = "保存时将排除金圈所指位置。重新勾选会改为确认。"
             if subtitle := row.get("subtitle"):
                 source = "听写" if subtitle.get("source") == "asr" else "字幕"
                 text = subtitle["text"]
-                guide = f"附近{source}可能指向画外  ·  " + (text[:40] + "…" if len(text) > 40 else text)
+                guide += ("\n" if guide else "") + f"附近{source}可能指向画外  ·  " + (
+                    text[:40] + "…" if len(text) > 40 else text)
                 self.caption.setToolTip(f'{lib.stamp(subtitle["start"])}  {text}')
+            if not guide:
+                guide = "点击大图可调整金圈，确认或排除后才会保存。"
             self.caption.setText(f'第 {row["episode"]} 集  ·  {lib.stamp(row["at"])}  ·  {hint}\n{guide}')
         self.photo.redraw()
 
@@ -219,23 +258,63 @@ class PortraitBrowser(QDialog):
         if not 0 <= i < len(self.items) or not self.pictures[i]:
             return
         self.items[i] = {**self.items[i], "point": point, "adjusted": True}
+        self.items[i].pop("negative", None)
+        self.items[i].pop("original_title", None)
         entry = self.grid.item(i)
         # The original face crop may belong to someone else after a new click.
         thumb = self.photo.image.scaled(self.grid.iconSize(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         icon = QIcon(tagged(thumb, point))
         entry.setIcon(icon)
+        row = self.items[i]
+        entry.setText(f'{row["episode"]} · {lib.stamp(row["at"])[:-4]}')
+        entry.setToolTip("已调整位置")
         entry.setCheckState(Qt.Checked)
         self.preview(i)
 
     def checked(self):
-        return [i for i in range(self.grid.count()) if self.grid.item(i).checkState() == Qt.Checked]
+        return [i for i in range(self.grid.count()) if self.pictures[i] and
+                self.grid.item(i).checkState() == Qt.Checked]
+
+    def pending(self):
+        return [i for i, row in enumerate(self.items) if row.get("negative")]
+
+    def toggle_negative(self):
+        i = self.grid.currentRow()
+        if not 0 <= i < len(self.items) or not self.pictures[i]:
+            return
+        entry, row = self.grid.item(i), self.items[i]
+        entry.setCheckState(Qt.Unchecked)
+        if row.pop("negative", False):
+            entry.setText(row.pop("original_title"))
+        else:
+            row.update(negative=True, original_title=entry.text())
+            entry.setText("× 待排除")
+        self.preview(i)
+        self.update_count()
+
+    def check_changed(self, entry):
+        i = self.grid.row(entry)
+        if entry.checkState() == Qt.Checked and 0 <= i < len(self.items):
+            row = self.items[i]
+            if row.pop("negative", False):
+                entry.setText(row.pop("original_title"))
+                if i == self.grid.currentRow():
+                    self.preview(i)
+        self.update_count()
 
     def update_count(self):
-        n = len(self.checked())
-        self.save.setEnabled(n > 0)
-        self.save.setText(f"确认 {n} 张" if n else "确认勾选")
+        n, rejected = len(self.checked()), len(self.pending())
+        self.save.setEnabled(n + rejected > 0)
+        self.exclude.setVisible(not rejected)
+        self.exclude.setEnabled(n > 0 and not rejected)
+        self.save.setText(f"确认 {n} · 排除 {rejected}…" if rejected else (f"确认 {n} 张" if n else "确认勾选"))
 
-    def confirm(self):
+    def confirm(self, *, exclude=False):
+        checked, negatives = self.checked(), self.pending()
+        if exclude:
+            checked, negatives = [], checked
+        if not checked and not negatives:
+            return
         name = self.name.currentText().strip()
         if not name:
             self.name.setFocus()
@@ -243,23 +322,33 @@ class PortraitBrowser(QDialog):
             return
         saved = 0
         try:
-            for i in self.checked():
+            visible = self.visible_from.text().strip()
+            user.visibility(self.scope, visible)
+            if negatives:
+                options = {"accepted": len(checked)} if checked else {}
+                if not confirm_exclusion(self, name, len(negatives), **options):
+                    return
+            for i in checked + negatives:
                 if self.page.scope != self.scope:
                     raise ValueError("观看范围已变化，请重新打开。")
                 row = self.items[i]
                 portraits.picture(self.page.db, self.scope, row)
                 user.mark(self.page.db, self.scope, row["ref"], name, row["at"], *row["point"],
-                          visible_from=self.visible_from.text().strip())
+                          visible_from=visible, exclude=i in negatives)
                 self.changed = True
                 saved += 1
+                if row.pop("negative", False):
+                    self.grid.item(i).setText(row.pop("original_title"))
                 self.grid.item(i).setCheckState(Qt.Unchecked)
-                if self.gallery.findData(name) < 0:
-                    self.gallery.addItem("找相似图 · " + name, name)
+                if i not in negatives and self.gallery.findData(name) < 0:
+                    self.gallery.addItem("按角色查找 · " + name, name)
                     self.name.addItem(name)
         except (OSError, ValueError, sqlite3.Error) as exc:
+            self.preview(self.grid.currentRow())
+            self.update_count()
             error(self, f"已保存 {saved} 张，其余未保存。{exc}")
             return
-        self.note.setText(f"已确认 {saved} 张。可在「角色参考」逐条撤回。")
+        self.note.setText(f"已确认 {len(checked)} 张，排除 {len(negatives)} 张。其余跳过。可在「角色参考」撤回。")
         self.name.setCurrentIndex(-1)
         if self.gallery.currentData():
             self.name.setCurrentText(self.gallery.currentData())

@@ -120,7 +120,9 @@ def parser():
     p.add_argument("--comment", default="", help="用户明确给出的补充或纠错")
     visible_help = "默认沿用本次范围，可按用户要求填写更早的进度，如 3 或 3@12:30"
     p.add_argument("--visible-from", help=visible_help)
-    cmd("cast", "本次范围内用户已标明的角色参考图", scope=True).add_argument("--name")
+    cast = cmd("cast", "本次范围内用户已标明的角色参考图", scope=True)
+    cast.add_argument("--name")
+    cast.add_argument("--excluded", action="store_true", help="单独查看明确排除的位置和撤回编号")
     index = cmd("index-portraits", "按需为已有取样建立可续跑的本地外观索引，不改观察")
     index.allow_abbrev = False
     index.add_argument("--title", required=True, help="作品名，与 works 返回值一致")
@@ -130,26 +132,34 @@ def parser():
     index.add_argument("--detector", type=Path, required=True)
     index.add_argument("--encoder", type=Path, required=True)
     index.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    index.add_argument("--body-detector", type=Path, help="可选的独立人物定位模型，须同时提供身体特征模型")
+    index.add_argument("--body-encoder", type=Path, help="独立提取人物外观特征，不以衣着确认身份")
+    index.add_argument("--motion", action="store_true", help="在相邻关键帧间检查双向运动，遇到切镜提示即停止")
     photos = cmd("portraits", "浏览未确认的角色图片，或按已确认参考图找相似画面", scope=True)
     for action in (index, photos):
-        action.add_argument("--kind", choices=("animation", "live"), required=action is index)
+        action.add_argument("--kind", choices=("animation", "live", "live-arc"), required=action is index)
         action.add_argument("--episodes", type=int, nargs="+")
         action.add_argument("--from", dest="start", type=lib.seconds, default=0.)
         action.add_argument("--to", dest="end", type=lib.seconds)
     photos.add_argument("--name", help="只用当前可见且已确认的这个名字找相似画面")
     photos.add_argument("--cue", help="找含此称呼的字幕前后几秒，不能据此认定身份")
     photos.add_argument("--words", help="按画面描述和动作线索进一步筛选并排序")
-    photos.add_argument("--wider", action="store_true", help="按参考图查询时也列依据较弱的相似画面")
+    purpose = photos.add_mutually_exclusive_group()
+    purpose.add_argument("--wider", action="store_true", help="按参考图查询时也列依据较弱的相似画面")
+    purpose.add_argument("--suggest", action="store_true", help="按名挑有助补充参考的不同角度供用户确认")
+    purpose.add_argument("--leads", action="store_true", help="单独找容易漏掉的外观和连续动作线索，须回看")
     photos.add_argument("--all-frames", action="store_true", help="按参考图查找时，同一条记录也返回多张匹配图")
     photos.add_argument("--limit", type=int, default=8)
     photos.add_argument("--offset", type=int, default=0)
     photos.add_argument("--out", type=Path, help="把本页做成有序号和时间的图片，另存为新 JPEG")
+    photos.add_argument("--neighbors", action="store_true", help="配合 --out，每行一个候选，左右附同段前后图")
     p = cmd("mark", "只记录用户已确认的本帧角色，可为人物或动物", scope=True)
     p.add_argument("ref")
     image = p.add_mutually_exclusive_group(required=True)
     image.add_argument("--at", type=lib.seconds, help="取 get 返回的关键帧时间")
     image.add_argument("--pick", type=int, help="这条记录中的取样图号，从 1 开始。可用 portraits 的 pick")
     p.add_argument("--name", required=True)
+    p.add_argument("--exclude", action="store_true", help="用户明确排除此位置是该角色。未选择不等于排除")
     p.add_argument("--point", nargs=2, type=float, required=True, metavar=("X", "Y"), help="左上到右下，坐标从 0 到 1")
     p.add_argument("--visible-from", help=visible_help)
     p = cmd("unmark", "撤回指定的角色标记，不改原图和观察", scope=True)
@@ -245,11 +255,19 @@ def index_pictures(db, a):
     """Preprocessing permission is independent of any subsequent reader's progress."""
     from . import portrait_index, portrait_models
     scope = reader.Scope.parse(a.title, "end" if a.all_imported else a.through)
+    if bool(a.body_detector) != bool(a.body_encoder):
+        raise ValueError("请同时指定 --body-detector 和 --body-encoder")
+    body_load = None
+    if a.body_detector:
+        def body_load():
+            return portrait_models.load(portrait_index.body_kind(a.kind), a.body_detector, a.body_encoder, a.device)
     result = portrait_index.build(db, scope, a.kind,
                                   lambda: portrait_models.load(a.kind, a.detector, a.encoder, a.device),
-                                  episodes=a.episodes, start=a.start, end=a.end)
+                                  episodes=a.episodes, start=a.start, end=a.end, body_load=body_load, motion=a.motion)
     if a.all_imported:
         result.pop("regions")
+        if "body" in result:
+            result["body"].pop("regions")
     return result
 
 
@@ -271,12 +289,13 @@ def read(db, a):
     if c == "check":
         return user.check(db, scope, a.ref, a.state, a.comment, visible_from=a.visible_from)
     if c == "cast":
-        return user.gallery(db, scope, a.name)
+        return user.gallery(db, scope, a.name, excluded=a.excluded)
     if c == "portraits":
         from . import portraits
         return portraits.find(db, scope, name=a.name, cue=a.cue, kind=a.kind, words=a.words,
-                              wider=a.wider, all_frames=a.all_frames, limit=a.limit, offset=a.offset,
-                              out=a.out, episodes=a.episodes, start=a.start, end=a.end)
+                              wider=a.wider, suggest=a.suggest, leads=a.leads, all_frames=a.all_frames,
+                              limit=a.limit, offset=a.offset,
+                              out=a.out, neighbors=a.neighbors, episodes=a.episodes, start=a.start, end=a.end)
     if c == "mark":
         at = a.at
         if a.pick is not None:
@@ -284,7 +303,7 @@ def read(db, a):
             if not 1 <= a.pick <= len(frames):
                 raise ValueError("取样图号超出这条记录的范围")
             at = frames[a.pick-1]["at"]
-        return user.mark(db, scope, a.ref, a.name, at, *a.point, visible_from=a.visible_from)
+        return user.mark(db, scope, a.ref, a.name, at, *a.point, visible_from=a.visible_from, exclude=a.exclude)
     if c == "unmark":
         return user.withdraw(db, scope, a.ref, a.key)
     if c in ("query", "context", "shots"):
