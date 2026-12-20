@@ -41,6 +41,18 @@ class AgentTests(FilmCase):
         self.assertIn("离线", self.cli(*args, "--to", ".56", "--raw", code=2)["error"])
         self.assertEqual(list(self.db.iterdump()), before)
 
+    def test_protective_pause_is_not_a_successful_batch(self):
+        self.add(self.film())
+        models.save(self.home, {"visual": {"command": [str(self.root / "absent.exe"), "{port}"],
+                                          "model": "fixture"}})
+        for command in ("start", "resume"):
+            result = self.cli(command, "--foreground", code=1)
+            self.assertEqual(result["intent"], "pause")
+            self.assertTrue(result["last_error"])
+            self.assertFalse(result["failures"])
+        models.save(self.home, fixture(self.root))
+        self.assertEqual(self.cli("resume", "--foreground")["progress"], 1.)
+
     def test_panel_free(self):
         path = self.film()
         models.save(self.home, fixture(self.root))

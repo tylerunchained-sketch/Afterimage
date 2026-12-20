@@ -433,7 +433,8 @@ def main():
             print(lib.pack(result))
         return 1 if isinstance(result, dict) and (result.get("errors") or
                     args.command == "index-portraits" and not result["complete"] or
-                    args.command in ("start", "resume") and result.get("failures")) else 0
+                    args.command in ("start", "resume") and
+                    (result.get("failures") or result.get("last_error"))) else 0
     except Exception as exc:
         if sys.stderr:
             print(lib.pack({"error": str(exc) or type(exc).__name__}), file=sys.stderr)
