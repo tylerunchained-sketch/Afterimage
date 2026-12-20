@@ -32,7 +32,16 @@ Afterimage 把本机视频整理成带时间的画面、声音和字幕记录。
 
 表中取画面理解和声音理解各 3 轮独立测试的结果。显存增量按 `nvidia-smi` 采样峰值减去加载前的占用（约 1.6 GiB）估算。全卡峰值包含桌面和其他程序，采样可能漏掉瞬时峰值。台词听写也用过同一个声音模型，表中只列声音理解的读数。
 
-**显存少于 32 GB 能用吗？** 上述配置的画面分析全卡占用已超过 24 GiB。换用更小的模型、调整量化或上下文长度都会影响显存需求。我们没有测定最低配置，建议先用熟悉的短片做[小样本试跑](docs/models.md#第一次接入)，也可以只把画面分析交给云端。
+### 24 GB 和 16 GB 显卡的本地模型推荐
+
+以下推荐来自模型资料和社区经验，假设用 llama.cpp 在单卡上分时加载画面和声音模型。**Afterimage 尚未在这两档显卡上实测。**
+
+| 显存 | 画面理解 | 声音理解 | 台词听写（可选） |
+| --- | --- | --- | --- |
+| **24 GB** | [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · `UD-IQ4_XS` | [Qwen3-Omni-30B-A3B-Instruct](https://huggingface.co/ggml-org/Qwen3-Omni-30B-A3B-Instruct-GGUF) · `Q4_K_M` | 沿用声音模型 |
+| **16 GB** | [Qwen3.5-9B](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · `Q8_0` | [Qwen2.5-Omni-7B](https://huggingface.co/ggml-org/Qwen2.5-Omni-7B-GGUF) · `Q8_0` | [Qwen3-ASR-1.7B](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF) · `Q8_0` |
+
+请为各模型配好对应的多模态投影文件（`mmproj`）。24 GB 方案需将 Qwen4 的 Engram 表放在显存外，详见 [Unsloth 部署指南](https://unsloth.ai/docs/models/qwen4)。建议先用熟悉的短片做[小样本试跑](docs/models.md#第一次接入)，显存吃紧时也可以只把画面分析交给云端。
 
 [自动化测试](docs/verification.md)使用合成素材和模拟服务。[角色外观检索](docs/characters.md)使用独立模型，显存占用另计。
 
