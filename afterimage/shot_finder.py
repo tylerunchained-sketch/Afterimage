@@ -66,6 +66,7 @@ class ShotFinder(QDialog):
         self.items = []
         self.count.setText("在所选集数和时间内查找")
         self.ref = None
+        self.cells = []
         self.image = QPixmap()
         self.caption.setText("按画面线索找出处")
         self.excerpt.clear()
@@ -103,7 +104,8 @@ class ShotFinder(QDialog):
         self.count.setText(f"候选画面   {len(items)} 条")
         self.list.model().setStringList([
             f'{i:02}    第 {r["episode"]} 集   {lib.stamp(r["start"]).removeprefix("00:")}\n'
-            + ("、".join(r["matched"][:3]) or "查看取样跨度")
+            + ("相邻两段  ·  " if "next_shot" in r else "")
+            + ("、".join(r["matched"][:2 if "next_shot" in r else 3]) or "查看取样跨度")
             for i, r in enumerate(items, 1)])
         if items:
             pos = next((i for i, r in enumerate(items) if r["ref"] == self.page.anchor), 0)
@@ -116,17 +118,24 @@ class ShotFinder(QDialog):
         ep = row["episode"]
         self.ref = row["ref"]
         self.jump.setEnabled(True)
-        self.caption.setText(clock_range((ep, row["start"], ep, row["end"])) + ("  ·  复核" if row.get("review") else ""))
-        self.excerpt.setText(" ".join(row["text"].split()))
-        clues = "、".join(row["matched"][:5])
+        parts = [row, row["next_shot"]] if "next_shot" in row else [row]
+        title = clock_range((ep, row["start"], ep, parts[-1]["end"]))
+        if len(parts) > 1:
+            title += "  ·  相邻两段"
+        self.caption.setText(title + ("  ·  复核" if row.get("review") else ""))
+        passages = [" ".join(p["text"].split()) for p in parts]
+        if len(parts) == 2:
+            passages = [f"{i:02}   {s}" for i, s in enumerate(passages, 1)]
+        self.excerpt.setText("\n".join(passages))
+        clues = "  →  ".join("、".join(p["matched"][:3]) for p in parts)
         if "sample_span" in row:
             clues += f'  未标出切换的取样跨度 {row["sample_span"]:.2f} 秒，不能据此认定长镜头'
-        check = row.get("user_check", {}).get("comment", "")
+        check = any(p.get("user_check", {}).get("comment") for p in parts)
         self.hint.setText(("用户有补充，请看原记录。  " if check else "") + "匹配线索   " + clues)
         self.image = QPixmap()
         try:
-            data, meta = board.build(self.page.db, self.scope, [self.ref], interactive=True)
-            self.cells = meta["groups"][0]["frames"]
+            data, meta = board.build(self.page.db, self.scope, [p["ref"] for p in parts], interactive=True)
+            self.cells = [f for group in meta["groups"] for f in group["frames"]]
             self.image.loadFromData(data)
         except (OSError, ValueError):
             self.photo.setText("无法读取关键帧，可查看原记录")

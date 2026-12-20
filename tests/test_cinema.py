@@ -96,6 +96,55 @@ class CinemaTests(SyntheticLibrary):
         with self.assertRaises(ValueError):
             cinema.find(self.db, self.scope, "  ")
 
+    def test_ordered_clues_span_only_touching_visible_records(self):
+        self.db.execute("UPDATE media SET duration=18")
+        self.replace_text("特写，侧脸张嘴。")
+        self.append(1, 4, 8, "空旷大厅，地上有人。")
+        self.append(2, 8, 12, "手持雨伞。")
+        self.append(3, 13, 18, "栏杆旁的大楼。")
+        words = "侧脸大喊之后，切到空旷的大厅"
+        first = self.cli("shots", words, "--limit", "1")["items"][0]
+        self.assertEqual(first["ref"], self.ref)
+        second = first["next_shot"]
+        self.assertEqual(second["ref"], self.v + "/1")
+        self.assertEqual(second["start"], first["end"])
+        self.assertIn("大厅", second["text"])
+        self.assertNotIn("大厅", first["text"])
+        self.assertNotIn("next_shot", second)
+        self.assertNotIn("frames", second)
+        for phrase in ("大厅之后侧脸张嘴", "侧脸和大厅", "打伞之后切到栏杆"):
+            self.assertNotIn("next_shot", str(self.cli("shots", phrase)["items"]))
+        for flags in (("--to", "4"), ("--to", "6", "--strict"), ("--search", "侧脸")):
+            self.assertNotIn("next_shot", str(self.cli("shots", words, *flags)["items"]))
+        scoped = self.cli("shots", words, through="1@7.99")["items"]
+        self.assertNotIn("大厅", str(scoped))
+        self.assertNotIn("next_shot", str(scoped))
+        self.assertIn("next_shot", self.cli("shots", words, through="1@8")["items"][0])
+
+    def test_distinctive_props_in_short_catalogue_and_no_cross_episode_links(self):
+        self.replace_text("雪山。")
+        self.append(1, 4, 8, "钢琴。")
+        self.record(self.add(ep=2), "white")
+        self.db.execute("UPDATE notes SET start=8,end=12,body=? WHERE version!=?",
+                        (lib.pack({"raw": "落日。"}), self.v))
+        a = self.cli("shots", "雪山然后钢琴")["items"]
+        self.assertEqual(a[0]["next_shot"]["ref"], self.v + "/1")
+        self.assertNotIn("next_shot", str(self.cli("shots", "钢琴然后落日", through="2")["items"]))
+
+    def test_focus_lighting_and_clothes_remain_search_hints(self):
+        self.replace_text("红色行人信号灯亮着，斑马线上两人相拥。蓝发女子穿红衣。")
+        self.append(1, 4, 8, "前景是肩膀，焦点转移到虚化背景里的男人。")
+        hit = self.cli("shots", "两个人在人行横道上抱在一起，旁边是红灯")["items"][0]
+        self.assertEqual(hit["ref"], self.ref)
+        self.assertTrue({"拥抱", "人行横道"} <= set(hit["matched"]))
+        self.assertNotIn("蓝衣", str([r["matched"] for r in self.cli("shots", "蓝衣")["items"]]))
+        focus = self.cli("shots", "过肩，拉焦")["items"][0]
+        self.assertEqual(focus["ref"], self.v + "/1")
+        self.assertTrue({"过肩", "焦点转移"} <= set(focus["matched"]))
+        self.replace_text("背景没有明显虚化，未出现过肩镜头。")
+        self.assertFalse(self.cli("shots", "虚化", "--to", "4")["items"])
+        self.assertFalse(self.cli("shots", "过肩", "--to", "4")["items"])
+
     def test_all_frames_time_neighbours_and_partial_progress(self):
         self.db.execute("UPDATE media SET duration=12")
         self.replace_text("切换", cuts=[1.8])

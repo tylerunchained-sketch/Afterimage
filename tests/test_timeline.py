@@ -8,7 +8,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolTip
 
-from afterimage import desktop, library as lib, reader, ui
+from afterimage import cinema, desktop, library as lib, reader, ui
 from afterimage.shot_finder import ShotFinder
 from afterimage.timeline import clock_range
 from .test_storage import SyntheticLibrary
@@ -106,6 +106,30 @@ class TimelineTests(SyntheticLibrary):
         self.assertFalse(dlg.isVisible())
         self.assertTrue(p.board.isHidden())
         self.assertEqual(lib.get(self.db, "intent"), "")
+
+    def test_shot_pair_displays_two_rows_and_separate_sources(self):
+        _, version = self.episode(1, 2)
+        self.db.execute("UPDATE notes SET body=? WHERE n=0", (lib.pack({"raw": "背影，手里有一把伞。"}),))
+        self.db.execute("UPDATE notes SET start=4,body=? WHERE n=1", (lib.pack({"raw": "空旷的雪山。"}),))
+        self.db.execute("INSERT INTO frames SELECT version,1,4,file FROM frames WHERE n=0 AND at=0")
+        p = self.open_page()
+        dlg = ShotFinder(p, p.time_filters())
+        self.addCleanup(dlg.close)
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        dlg.populate(cinema.find(p.db, p.scope, "背影，然后切到雪山")["items"])
+        self.assertIn("相邻两段", dlg.caption.text())
+        self.assertIn("\n02", dlg.excerpt.text())
+        self.assertIn("雪山", dlg.excerpt.text())
+        self.assertEqual(dlg.ref, version + "/0")
+        self.assertEqual([x["at"] for x in dlg.cells], [0, 1, 4])
+        self.assertEqual(dlg.cells[-1]["ref"], version + "/1")
+        self.assertGreater(dlg.cells[-1]["bounds"][1], dlg.cells[0]["bounds"][3])
+        with patch.object(p, "enlarge") as zoom:
+            dlg.zoom()
+            self.assertEqual(zoom.call_args.args[2], dlg.cells)
+        dlg.reset()
+        self.assertFalse(dlg.cells)
 
     def test_dense_context_opens_on_correct_page(self):
         _, version = self.episode(1, 101)

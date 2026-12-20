@@ -71,7 +71,8 @@ def build(db, scope, refs, *, at=None, neighbors=False, interactive=False):
         raise ValueError("超过 JPEG 单图高度，请把记录分成几组导出")
     sheet = Image.new("RGB", ((w+gap)*cols + gap, (h+bar+gap)*rows + gap), "#101921")
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default(size=15 if single else 14)
+    compact = interactive and not single
+    font = ImageFont.load_default(size=20 if compact else (15 if single else 14))
     root = lib.home_of(db) / "frames"
     line = 0
     for no, group in enumerate(groups, 1):
@@ -91,11 +92,11 @@ def build(db, scope, refs, *, at=None, neighbors=False, interactive=False):
                 f["missing"] = True
                 draw.text((x+12, y+h//2), "Image unavailable", font=font, fill="#ffd69f")
             tag = {"before": "PRE", "after": "NEXT"}.get(f.get("context"), f'#{f["index"]:02}')
-            color = "#2a3848" if "context" in f else "#14554e"
+            color = "#2a3848" if "context" in f else ("#14554e" if no % 2 else "#344e75")
             draw.rectangle((x, y+h, x+w-1, y+h+bar-1), fill=color)
             time = lib.stamp(f["at"]).removeprefix("00:")
-            label = f'{no:02}   E{group["episode"]:02}   {time}   {tag}'
-            draw.text((x+8, y+h+5), label, font=font, fill="#f3faf9")
+            label = f'{no:02}    {time}    {tag}' if compact else f'{no:02}   E{group["episode"]:02}   {time}   {tag}'
+            draw.text((x+8, y+h+bar//2), label, font=font, fill="#f3faf9", anchor="lm")
             if f["cut_hint"]:
                 draw.rectangle((x, y+h, x+3, y+h+bar-1), fill="#ffc571")
             if f.get("nearest"):
