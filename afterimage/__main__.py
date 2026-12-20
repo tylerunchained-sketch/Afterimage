@@ -12,7 +12,7 @@ import sys
 from . import __version__, annotations as user, attention, library as lib, media, models, reader, worker
 
 READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "shots", "board",
-        "frame", "listen", "checks", "cast")
+        "frame", "sequence", "listen", "checks", "cast")
 CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
 
 
@@ -94,9 +94,16 @@ def parser():
     selection.add_argument("--at", type=lib.seconds, help="单条记录，只看离此时间最近的图和前后各一张，可跨切换")
     selection.add_argument("--pick", nargs="+", help="每条只看指定的取样图号，从 1 开始，最后一张可写 last")
     p.add_argument("--neighbors", action="store_true", help="包含同版本紧邻记录的边界帧")
-    output = p.add_mutually_exclusive_group(required=True)
-    output.add_argument("--out", type=Path, help="写入一个新的 JPEG 文件")
-    output.add_argument("--raw", action="store_true", help="向标准输出直接写入 JPEG 字节")
+    seq = cmd("sequence", "原片连看，按实际时间核对取样之间的动作，不改资料", scope=True, mid=True)
+    seq.add_argument("--from", dest="start", type=lib.seconds, required=True)
+    seq.add_argument("--to", dest="end", type=lib.seconds, required=True, help="不含此时刻")
+    how = seq.add_mutually_exclusive_group()
+    how.add_argument("--count", type=int, default=8, help="按时间抽看，默认最多 8 张")
+    how.add_argument("--every-frame", dest="count", action="store_const", const=None, help="逐帧核对短片段")
+    for action in (p, seq):
+        output = action.add_mutually_exclusive_group(required=True)
+        output.add_argument("--out", type=Path, help="写入一个新的 JPEG 文件")
+        output.add_argument("--raw", action="store_true", help="向标准输出直接写入 JPEG 字节")
     p = cmd("checks", "可选的核对片段，不会暂停队列", scope=True)
     p.add_argument("--id", type=int, nargs="+")
     p = cmd("check", "记录用户看过、仍不清楚、补充或重新提醒", scope=True)
@@ -120,6 +127,7 @@ def parser():
         p = cmd(name, help, scope=True)
         if name == "shots":
             p.add_argument("words", help="用一句话描述要找的画面")
+            p.add_argument("--scan", action="store_true", help="按不同来源返回短摘录，先浏览更多候选，再按编号核实")
         if name != "context":
             p.add_argument("--episodes", type=int, nargs="+")
             p.add_argument("--id", type=int)
@@ -226,7 +234,7 @@ def read(db, a):
                         search=a.search, strict=a.strict)
         if c == "shots":
             from .cinema import find
-            return find(db, scope, a.words, **opts)
+            return find(db, scope, a.words, scan=a.scan, **opts)
         opts.update(layer=a.layer, detail=a.detail, notes=a.notes, ends=a.ends)
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)
@@ -239,6 +247,9 @@ def read(db, a):
     elif c == "board":
         from .board import build
         data, result = build(db, scope, a.refs, at=a.at, neighbors=a.neighbors, pick=a.pick)
+    elif c == "sequence":
+        from .board import sequence
+        data, result = sequence(db, scope, a.id, a.start, a.end, a.count)
     else:
         at, data = reader.frame(db, scope, a.id, a.at, hd=a.hd, version=a.version)
         result = {"type": "image/jpeg", "at": at}
@@ -246,7 +257,7 @@ def read(db, a):
             if not a.raw and not a.out:
                 return {**result, "path": str(data)}
             data = data.read_bytes()
-    if c in ("frame", "board") and a.out:
+    if c in ("frame", "board", "sequence") and a.out:
         with a.out.open("xb") as f:
             f.write(data)
         return {**result, "path": str(a.out.resolve())}

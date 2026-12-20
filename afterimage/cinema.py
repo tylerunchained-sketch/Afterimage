@@ -10,6 +10,9 @@ from . import reader
 
 # Search vocabulary and what actually counts as a clue in an observation. A close face
 # alone is no evidence of distortion. A person's gaze is not the camera's angle.
+_FOCUS = r"(?<!视线)(?<!目光)(?<!视线的)(?<!目光的)(?<!视觉)(?<!注意力)焦点"
+_FOCUS_QUERY = (r"[拉转换移]焦(?!距|段)|焦点.{0,8}[转移变换跑到]|对焦.{0,4}[到转换]|从虚|变得?清楚|"
+         r"清[晰楚]起来|由实到虚|景深变化|从糊|从模糊|(?:变|转)(?:为|得|成)?(?:虚|模糊|失焦|清晰)")
 _CUES = {
     "特写": (r"特写|怼|贴脸|很近|脸很大|占满|满屏|大脸|贴近|切近|脸占|贴着脸", r"特写|占满|充满画面|占据.{0,6}(?:大半|大部分|整个)|仅露出.{0,8}眼"),
     "远景": (r"全景|远景|很远|切远|人.{0,5}(?:很小|好小|极小|小小|小得|一点)|从远", r"远景|全景|人.{0,5}(?:很小|极小|微小|很远|如点)|远处.{0,8}人|人影|远方.{0,8}人"),
@@ -17,9 +20,12 @@ _CUES = {
     "仰拍": (r"仰拍|仰视|仰角|从下|往上拍|低处|低角度|低机位|贴地", r"仰拍|仰角|低(?:角度|机位)|仰视(?:视角|角度|镜头|构图|拍摄)|从下往上拍"),
     "全身": (r"全身|从头到脚", r"全身|从头到脚"),
     "中景": (r"半身|中景", r"中景|中近景|半身|腰部以上|胸部以上"),
-    "虚实": (r"景深|模糊|焦点|虚[的化掉实]|虚得|散景|对焦|失焦|糊成|清晰", r"虚化|散景|失焦|焦外|景深|焦点|[前背]景.{0,9}模糊|对焦|虚实"),
-    "焦点转移": (r"拉焦|转焦|焦点.{0,5}[转移变]|对焦.{0,3}[到转]|从虚|变清楚|清晰起来",
-             r"拉焦|转焦|焦点.{0,7}[转移变]|对焦.{0,4}[到转]|[从由][虚糊].{0,5}清|逐渐清晰|变得清晰"),
+    "虚实": (r"景深|模糊|焦点|虚[的化掉实]|虚得|散景|对焦|失焦|糊成|清晰|一虚一实|一实一虚|变得?虚|清楚起来",
+           r"虚化|散景|失焦|焦外|景深|" + _FOCUS + r"|[前背]景.{0,9}模糊|对焦|虚实"),
+    "焦点转移": (_FOCUS_QUERY, r"[拉转换移]焦(?!距|段)|" + _FOCUS + r"(?:发生|随之|逐渐|慢慢|开始|突然|快速|也|又|已)*"
+             r"(?:转[向移至到]|移[向至到动]|变化|切换|换[到至]|[从由][^，。；,\n]{1,20}(?:到|至|转[移向]|移向))|对焦.{0,3}[到转]"),
+    "清晰度变化": (_FOCUS_QUERY, (r"[从由](?:模糊|失焦|清晰|虚|糊|实).{0,6}(?:清|实|虚|模糊)|"
+                           r"(?:逐渐|渐渐|变[得为成]?|转[为成])(?:清晰|清楚|模糊|虚化|失焦)")),
     "过肩": (r"过肩|越肩|肩膀.{0,4}看", r"过肩|越肩|前景.{0,27}(?:肩|背对|后脑)|(?:肩膀|后脑).{0,8}前景"),
     "叠化": (r"叠化|叠在一起|叠印|淡[入出]|重[叠合]", r"叠化|叠印|淡[入出]|叠加|半透明|渐隐"),
     "透视线索": (r"广角|畸变|透视|近大远小|变形|拉伸|鱼眼", r"透视|近大远小|畸变|比例夸张|夸张.{0,5}(?:放大|缩小|变形)|鱼眼|广角|扭曲|拉伸"),
@@ -33,11 +39,21 @@ _CUES = {
     "闭眼": (r"闭眼|闭上|合眼|眨|眼.{0,4}闭", r"眨眼|闭.{0,3}眼|眼.{0,3}(?:闭|合拢|合上)"),
     "张嘴": (r"大喊|大叫|喊叫|张嘴|[嘴口].{0,5}张", r"张.{0,3}嘴|(?:嘴|口部|双唇|唇部).{0,5}(?:开|张)"),
     "笑容": (r"笑|嘴角.{0,3}扬", r"笑|嘴角.{0,5}(?:扬|翘)"),
-    "低头": (r"低.{0,2}头|往下看|向下看|看向下", r"低.{0,2}头|垂.{0,2}头|头.{0,4}下[垂低]|视线向下|目光向下"),
+    "低头": (r"低[下了着过]*头|往下看|向下看|低眼|垂眼|看向下",
+           r"[低垂][下了着过]*头|(?<!镜)头部?[^，。\s]{0,3}(?:下垂|低)|(?:视线|目光|眼神).{0,5}(?:向下|下垂|低垂|垂下)"),
     "抬头": (r"仰头|抬头|头.{0,4}抬|抬起头|抬.{0,2}眼|往上看", r"抬.{0,2}[眼头脸]|抬起视线|仰头|视线向上|头部.{0,4}(?:抬|仰|上扬)"),
-    "转身": (r"转身|转了个身|转背|转到背|背过身", r"转身|背对|转向|背部朝|身体.{0,4}转"),
+    "转身": (r"转身|转了个身|转背|转到背(?!景)|背过身", r"转身|背对|转向|背部朝|身体.{0,4}转"),
     "转头": (r"回头|转.{0,3}[头脸]|扭头", r"回头|[扭转].{0,3}[头脸]|[头脸].{0,4}[扭转]"),
     "起身": (r"起身|站起|站了起来|直起", r"起身|站起|直起|站立|起立"),
+    "坐姿": (r"坐|瘫在", r"坐(?:在|着|姿|于|下|到|起)|[围端斜盘落]坐"),
+    "躺卧": (r"躺|[侧仰俯平]卧|床上", r"躺|[侧仰俯平]卧|卧[在于]"),
+    "俯身": (r"弯腰|俯身|前倾|靠过来|探身", r"弯腰|前倾|俯身|探身|躬身|前探"),
+    "仰身": (r"仰身|后仰|往后靠|向后靠|向后倒", r"向后[倚靠]|后仰|后倾"),
+    "皱眉": (r"皱.{0,3}眉|眉.{0,3}皱|眉头|蹙眉", r"皱.{0,3}眉|眉.{0,4}(?:皱|锁|蹙|紧)|蹙眉"),
+    "人群": (r"人群|一群人|一堆人|好多人|很多人|一大群人", r"人群|多人|(?:一群|一大群|大量|大批|许多|密集).{0,4}人"),
+    "正面": (r"正面|正脸|迎面|冲着镜头|面对镜头", r"正面|正脸|正对(?:镜头|画面)|面(?:对|向)镜头"),
+    "左侧": (r"左[边面侧方端]|靠左|画左", r"左[边面侧端方]|偏左|靠左"),
+    "右侧": (r"右[边面侧方端]|靠右|画右", r"右[边面侧端方]|偏右|靠右"),
     "侧面": (r"侧脸|侧面|半张脸", r"侧脸|侧面|半张脸|脸部侧|侧颜"),
     "背面": (r"后脑|背影|背对|身后拍", r"后脑|背影|背对|背面|背部朝"),
     "画面边缘": (r"挤在|边缘|靠[左右]|贴边", r"边缘|靠[左右]|画面[左右][侧边]"),
@@ -74,7 +90,8 @@ _CUES = {
              r"镜头(?:缓慢|快速|向[左右前后]|突然)?(?:推进|拉[远近]|摇|移动|跟[拍随])|拉远|推近|跟拍|跟随镜头|移镜|镜头.{0,4}移[向动]"),
 }
 for _variants in ("人行横道|斑马线", "栏杆|护栏|围栏", "汽车|小车|轿车|车辆", "自行车|单车|脚踏车",
-                  "楼梯|阶梯|台阶", "走廊|过道|通道|长廊", "建筑|大楼|楼房|房子", "雨伞|打伞|撑伞",
+                  "楼梯|阶梯|台阶|上下楼", "走廊|过道|通道|长廊", "建筑|大楼|楼房|房子", "雨伞|打伞|撑伞",
+                  "孩子|小孩|儿童|小朋友|小男孩|小女孩|幼童", "老人|老太|老头|老年|年长|上了年纪",
                   "眼泪|泪水|泪痕|流泪|落泪", "牵手|拉手|手拉手|牵着手|手牵手"):
     _CUES[_variants.partition("|")[0]] = (_variants, _variants)
 
@@ -85,12 +102,13 @@ _TOKENS = re.compile(r"[\u3400-\u9fff]+|[a-z0-9]+|[\u3040-\u30ff]+")
 _SKIP = {"画面", "镜头", "一个", "人物", "就是", "夸张", "特别", "非常", "这个", "那个", "里面", "好像",
          "感觉", "时候", "动画", "有人", "的是", "的人", "明显", "最后", "前面", "后面", "背景", "前景"}
 _FILL = re.compile(r"镜头|画面|一个|好像|一下|突然|觉得|给人|非常|特别|有点|像是|然后|时候|这样|那里|"
+                   r"一直|几乎|之后|之前|旁边|只有|那种|记得|这里|后来|最后|一条|一张|随后|"
                    r"[在了的得和是一着很把看他她你我有就像又那这向从比到往与被也上下过来才个让都好]")
 
 
 _NEGATIVE = re.compile(r"(?:没有|并无|未见|看不出|未发现|未出现|未发生|未检测到|无(?!明显变化|人|光|字))"
                        r"(?=[^，。；,\n]{0,24}(?:畸变|透视|广角|变形|夸张|遮挡|切换|运镜|特写|仰拍|俯拍|移动|倾斜|"
-                       r"虚化|失焦|拉焦|焦点转移|过肩|叠化|反光|逆光|出画|拥抱|牵手))"
+                       r"虚化|失焦|[拉转换移]焦(?!距|段)|焦点.{0,4}(?:转移|变化|切换|移动)|过肩|叠化|反光|逆光|出画|拥抱|牵手))"
                        r"[^，。；,\n]*")
 _LONG = re.compile(r"长镜头|一镜到底|(?:一直|很久)?(?:不切|没切)(?:镜头)?|长时间|持续很久")
 
@@ -123,8 +141,18 @@ def _terms(words):
     return tokens - _SKIP
 
 
-def _sequence(scene, matches, strength, threshold):
+def _adjacent(matches):
     """Only use rows the reader already returned. Do not join through a gap or a different run."""
+    candidates = {m[0]["ref"]: m for m in matches}
+    for m in matches:
+        item = m[0]
+        version, n = reader._ref(item["ref"])
+        other = candidates.get(f"{version}/{n+1}")
+        if other and abs(item["end"] - other[0]["start"]) <= .0001:
+            yield m, other
+
+
+def _sequence(scene, adjacent, strength, threshold):
     parts = _TRANSITION.split(scene, maxsplit=1)
     if len(parts) != 2:
         return {}
@@ -138,17 +166,12 @@ def _sequence(scene, matches, strength, threshold):
         # Require a distinct clue for each part, in the requested order.
         return strength((m[1].keys() - other[1].keys()) & wanted[0], (m[2] - other[2]) & wanted[1])
 
-    candidates = {m[0]["ref"]: m for m in matches}
     links = {}
-    for m in matches:
-        item = m[0]
-        version, n = reader._ref(item["ref"])
-        other = candidates.get(f"{version}/{n+1}")
-        if other and abs(item["end"] - other[0]["start"]) <= .0001:
-            a = evidence(m, other, first)
-            b = evidence(other, m, second)
-            if min(a, b) >= threshold:
-                links[item["ref"]] = (b + min(a, b), other)
+    for m, other in adjacent:
+        a = evidence(m, other, first)
+        b = evidence(other, m, second)
+        if min(a, b) >= threshold:
+            links[m[0]["ref"]] = (.75 * (b + min(a, b)), other)
     return links
 
 
@@ -163,7 +186,7 @@ def _excerpt(body, anchors, size):
     return ("…" if left else "") + body[left:left+size] + ("…" if left+size < len(body) else "")
 
 
-def find(db, scope, words, *, limit=8, offset=0, **filters):
+def find(db, scope, words, *, limit=8, offset=0, scan=False, **filters):
     """Match only the same text and annotations available to this scoped reader."""
     words = words.strip().casefold()
     if not words or limit is not None and limit < 1 or offset < 0:
@@ -201,16 +224,17 @@ def find(db, scope, words, *, limit=8, offset=0, **filters):
     matches = [m for m in matches if any(m[1:]) or duration]
 
     def strength(clues, tokens):
-        return (sum(1.5 + weights["cue", name] for name in sorted(clues))
-                + sum(min(5., weights[t]) * (.55 if len(t) == 1 else 1) for t in sorted(tokens)))
+        return (sum(1 + weights["cue", name] for name in sorted(clues))
+                + sum(min(5., weights[t]) * (.6 if len(t) == 1 else 1) for t in sorted(tokens)))
 
     # Suppress chance overlaps without excluding distinctive words in a tiny collection.
-    links = _sequence(scene, matches, strength, min(1.55, math.log((total + 1) / 1.5)))
+    adjacent = list(_adjacent(matches))
+    links = _sequence(scene, adjacent, strength, min(1.55, math.log((total + 1) / 1.5)))
 
     def score(match):
         item, found, keys, names, exact = match
         # Very long descriptions accumulate incidental matches, especially on short questions.
-        length = max(1., len(item["text"]) / 130) ** .3
+        length = max(1., len(item["text"]) / 130) ** .2
         return (8*exact + 5*len(names) + strength(found, keys) / length
                 + math.log1p(item.get("sample_span", 0)) + links.get(item["ref"], (0,))[0])
 
@@ -218,6 +242,9 @@ def find(db, scope, words, *, limit=8, offset=0, **filters):
         item, found, keys, names, _ = match
         keys = sorted(keys, key=lambda t: (-len(t), -weights[t], t))
         item = {**item, "text": _excerpt(item["text"], [*found.values(), *keys], size)}
+        if scan:
+            # Keep timestamps, reader-visible caveats and corrections even in the short form.
+            return {k: v for k, v in item.items() if k not in ("layer", "cuts", "changes", "first_version", "reason")}
         primary = [*found, *sorted(names), *(k for k in keys if len(k) > 1)]
         item["matched"] = list(dict.fromkeys(primary or keys))[:8]
         missed = [name for name in cues if name not in found]
@@ -225,11 +252,36 @@ def find(db, scope, words, *, limit=8, offset=0, **filters):
             item["unconfirmed"] = missed
         return item
 
-    matches.sort(key=score, reverse=True)
+    scores = {m[0]["ref"]: score(m) for m in matches}
+    # A scene can straddle an arbitrary record boundary. Only the weaker score
+    # contributes, once, without importing the other row's claims or chaining boosts.
+    support = Counter()
+    if not duration and len(terms) + len(cues) >= 3:
+        for left, right in adjacent:
+            a, b = left[0]["ref"], right[0]["ref"]
+            value = .85 * min(scores[a], scores[b])
+            support[a] = max(support[a], value)
+            support[b] = max(support[b], value)
+    matches.sort(key=lambda m: scores[m[0]["ref"]] + support[m[0]["ref"]], reverse=True)
+    if scan and links:
+        # Reading a short list should not spend two places on the same source.
+        unique = {}
+        for match in matches:
+            ref = match[0]["ref"]
+            unique[ref] = match
+            if ref in links:
+                other = links[ref][1]
+                unique[other[0]["ref"]] = other
+        matches = list(unique.values())
     if limit is None:
         limit = len(matches)
+    page = matches[offset:offset+limit]
+    if scan:
+        return {"items": [present(match, 54) for match in page],
+                "next_offset": offset+limit if len(matches) > offset+limit else None,
+                "notice": "仅供定位。每条是单独记录的短摘录，按相关程度排列。可能省略人物、否定或切换，用 get 或 board 核实。"}
     items = []
-    for match in matches[offset:offset+limit]:
+    for match in page:
         link = links.get(match[0]["ref"])
         item = present(match, 78 if link else 144)
         if link:

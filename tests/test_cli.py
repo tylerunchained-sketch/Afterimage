@@ -17,6 +17,30 @@ class AgentTests(FilmCase):
             return proc.stdout
         return json.loads(proc.stdout or proc.stderr)
 
+    def test_source_sequence_is_read_only_and_respects_the_cutoff(self):
+        path = self.film(audio=False)
+        mid = self.add(path)
+        args = ("sequence", mid, "--title", "海岸", "--through", "1@00:00.56", "--from", ".12")
+        out = self.root / "连看.jpg"
+        before = list(self.db.iterdump())
+        result = self.cli(*args, "--to", ".56", "--out", out)
+        self.assertEqual(len(result["groups"][0]["frames"]), 8)
+        self.assertFalse(result["groups"][0]["every_frame"])
+        self.assertNotIn("jpeg", result["groups"][0]["frames"][0])
+        data = out.read_bytes()
+        self.assertEqual(self.cli(*args, "--to", ".56", "--count", "8", "--raw", raw=True), data)
+        self.assertIn("error", self.cli(*args, "--to", ".56", "--out", out, code=2))
+        self.assertEqual(out.read_bytes(), data)
+        all_frames = self.cli(*args, "--to", ".56", "--every-frame", "--out", self.root / "全部.jpg")
+        group, = all_frames["groups"]
+        self.assertTrue(group["every_frame"])
+        self.assertEqual([f["at"] for f in group["frames"]], [i/25 for i in range(3, 14)])
+        self.assertIn("error", self.cli(*args, "--to", ".561", "--raw", code=2))
+        self.assertIn("error", self.cli(*args, "--to", ".12", "--raw", code=2))
+        path.rename(self.root / "暂时离线.mkv")
+        self.assertIn("离线", self.cli(*args, "--to", ".56", "--raw", code=2)["error"])
+        self.assertEqual(list(self.db.iterdump()), before)
+
     def test_panel_free(self):
         path = self.film()
         models.save(self.home, fixture(self.root))

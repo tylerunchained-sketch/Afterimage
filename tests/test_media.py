@@ -11,6 +11,64 @@ from .support import FilmCase
 
 
 class MediaTests(FilmCase):
+    def test_precise_seek_time_identifies_the_same_mp4_frame(self):
+        path = self.root / "逐帧.mp4"
+        media.ffmpeg("-f", "lavfi", "-i", "testsrc2=s=80x48:r=24000/1001:d=2", "-c:v", "mpeg4", path)
+        info = media.inspect(path)
+        frames = [t for t, _ in samp.original_sequence(path, info, 0, info["duration"], None, 64)]
+        self.assertEqual(len(frames), 48)
+        self.assertNotEqual(lib.seconds(lib.stamp(frames[2])), frames[2])
+        for t in frames:
+            pos = lib.seconds(lib.stamp(t, precise=True))
+            self.assertEqual(samp.original_frame(path, info, pos)[0], t)
+        self.assertEqual(lib.stamp(3723.000081, precise=True), "01:02:03.000081")
+        self.assertEqual(lib.stamp(3723.123, precise=True), "01:02:03.123")
+        self.assertEqual(lib.stamp(.083417, precise=True), "00:00:00.083417")
+
+    def test_clock_input_does_not_drop_a_start_frame_or_include_the_end(self):
+        path = self.root / "时间边界.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "testsrc2=s=80x42:r=25:d=70", "-g", "25", "-c:v", "ffv1", path)
+        info = media.inspect(path)
+        for seconds in (61.029, 61.096, 62.596, 66.567, 68.04, 68.96, 76.034, 1832.053):
+            self.assertEqual(lib.seconds(lib.stamp(seconds)), seconds)
+        self.assertEqual(lib.seconds("01:08.960001"), 68.960001)
+        self.assertEqual(samp.original_frame(path, info, lib.seconds("1:08,040"))[0], 68.04)
+        series = samp.original_sequence(path, info, 68.92, lib.seconds("1:08.960"), None, 80)
+        self.assertEqual([t for t, _ in series], [68.92])
+
+    def test_source_sequence_includes_real_edges_and_preserves_a_one_frame_flash(self):
+        path = self.film(audio=False)
+        info = media.inspect(path)
+
+        def read(lo, hi, count):
+            return list(samp.original_sequence(path, info, lo, hi, count, 128))
+
+        pairs = read(.47, .6, None)
+        self.assertEqual([t for t, _ in pairs], [.48, .52, .56])
+        self.assertEqual(read(.47, .6, 8), pairs)
+        self.assertEqual(read(.48, .6, 2), [pairs[0], pairs[2]])
+        self.assertEqual(read(.48, .52, 8), [pairs[0]])
+        self.assertEqual(read(.481, .52, 8), [])
+        self.assertEqual(read(.48, .52, None), [pairs[0]])
+        for (_, blob), white in zip(pairs, (False, True, False), strict=True):
+            with Image.open(io.BytesIO(blob)) as im:
+                self.assertEqual(im.size, (128, 72))
+                self.assertEqual(im.getpixel((60, 30))[0] > 200, white)
+        with self.assertRaises(ValueError):
+            read(0., 2., 1)
+
+    def test_sparse_source_sequence_seeks_and_returns_actual_times(self):
+        path = self.root / "稀疏.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "testsrc2=s=88x48:r=2:d=60", "-g", "6", "-c:v", "ffv1", path)
+        info = media.inspect(path)
+        series = list(samp.original_sequence(path, info, 3.1, 56., 4, 88))
+        self.assertEqual([x[0] for x in series], [3.5, 20.5, 38., 55.5])
+        for at, data in series:
+            t, frame = samp.original_frame(path, info, at)
+            self.assertEqual(t, at)
+            with Image.open(io.BytesIO(data)) as a, Image.open(io.BytesIO(frame)) as b:
+                self.assertLess(np.mean(np.abs(np.array(a, dtype=float)-np.array(b))), 6)
+
     def test_millisecond_rounding_at_eof_cannot_create_an_extra_voice_fragment_on_resume(self):
         path = self.root / "短声轨.mkv"
         media.ffmpeg("-f", "lavfi", "-i", "color=s=64x64:d=6",

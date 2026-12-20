@@ -249,6 +249,60 @@ def original_frame(path, info, at):
         return found[0], jpeg(found[1], sar=float(stream.sample_aspect_ratio or 1), display={})
 
 
+def original_sequence(path, info, start, end, count, width):
+    """Decode a half-open time range. Only selected source frames are encoded."""
+    if count is not None and count < 2:
+        raise ValueError("连看至少需要两张图，单张请用高清帧")
+    with av.open(path) as movie:
+        stream = movie.streams[info["video"]]
+        display = {}
+        sar = float(stream.sample_aspect_ratio or 1)
+
+        def decode(pos):
+            base = _seek(movie, pos)
+            for frame in movie.decode(stream):
+                if frame.pts is None:
+                    raise ValueError("原片有缺少时间的画面，无法按时间逐帧核对")
+                t = round(frame.time - base, 6)
+                if t >= end:
+                    break
+                if t >= start:
+                    yield t, frame
+
+        def selected():
+            source = decode(start)
+            if count is None:
+                yield from source
+                return
+            last = pending = None
+            for i in range(count):
+                # Keep the first in-range frame, then the frame showing at each target.
+                # Reserve the following frame instead of using the final one twice.
+                target = start + (end - start) * (i / (count - 1))
+                if last is not None and target - last > 8:
+                    # Do not decode a whole feature for a handful of widely spaced pictures.
+                    source = decode(target)
+                    pending = None
+                pick, pending = pending, None
+                if pick is None or pick[0] < target:
+                    for t, frame in source:
+                        if last is not None and t <= last:
+                            continue
+                        if pick is not None and t > target:
+                            pending = t, frame
+                            break
+                        pick = t, frame
+                        if t >= target:
+                            break
+                if pick is None:
+                    break
+                last = pick[0]
+                yield pick
+
+        for t, frame in selected():
+            yield t, jpeg(frame, width, sar=sar, display=display)
+
+
 def wav(samples, rate):
     out = io.BytesIO()
     with wave.open(out, "wb") as w:

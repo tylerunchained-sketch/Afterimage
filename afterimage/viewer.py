@@ -6,10 +6,10 @@ from datetime import datetime
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
-from PySide6.QtWidgets import (QDialog, QInputDialog, QLineEdit, QMenu, QPlainTextEdit, QSizePolicy, QSplitter,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QProcess, QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (QDialog, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
+                               QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from . import annotations as user, attention, library as lib, manage, reader, recheck, storage
 from .characters import Characters, tagged, visibility_field
@@ -29,6 +29,7 @@ class LibraryPage(QWidget):
         self.suggestions = []
         self.checking = False
         self.frames = []
+        self.hd_request = None
         self.index = self.offset = 0
         self.next = None
         self.anchor = None
@@ -102,14 +103,20 @@ class LibraryPage(QWidget):
         self.preview.mousePressEvent = lambda _: self.enlarge()
         self.preview.setCursor(Qt.PointingHandCursor)
         self.frametime = label("", "small")
+        self.frametime.setStyleSheet("font-family:'Segoe UI';")
         self.prev_image = button("‹", lambda: self.show_frame(self.index - 1))
         self.next_image = button("›", lambda: self.show_frame(self.index + 1))
         self.board = button("分镜", self.show_board, "link")
         self.board.setToolTip("并排看这一条的全部取样，以及前后紧邻的画面")
         self.begin = QLineEdit()
         self.end = QLineEdit()
+        for time_field in (self.begin, self.end):
+            time_field.setAlignment(Qt.AlignCenter)
+            time_field.setObjectName("clipTime")
         self.begin.setToolTip("原片起点或高清取帧时间")
-        self.end.setToolTip("原声和复核终点")
+        self.end.setToolTip("原片连看、听原声和复核的终点，不含此时刻")
+        self.sequence = button("原片连看…", self.sequence_menu, "link")
+        self.sequence.setToolTip("从左侧起止时间抽看或逐帧核对原片，不调用模型，不改已有资料")
         self.audio = button("听原声", self.listen)
         self.hd = button("高清帧", self.high_res)
         self.review = button("复核…", self.review_menu)
@@ -132,7 +139,7 @@ class LibraryPage(QWidget):
         right = panel(box(self.heading, self.original, self.context, self.revisions, gap=2),
                       self.source, self.raw, self.preview,
                       box(self.prev_image, None, self.frametime, None, self.next_image, self.board, self.mark, gap=1),
-                      box(self.begin, label("至"), self.end),
+                      box(self.begin, label("至"), self.end, self.sequence, gap=4),
                       box(self.hd, self.audio, self.review, self.edit_note, gap=3), margin=12, gap=6)
         right.layout().setStretch(2, 3)
         right.layout().setStretch(3, 4)
@@ -518,6 +525,7 @@ class LibraryPage(QWidget):
         self.frames = []
         for w in (self.begin, self.end, self.revisions, self.hd, self.review, self.context, self.audio, self.edit_note):
             w.setEnabled(valid)
+        self.sequence.setEnabled(valid and not self.sequence.property("reading"))
         for w in (self.source, self.raw, self.begin, self.end):
             w.clear()
         self.source.setToolTip("")
@@ -570,8 +578,8 @@ class LibraryPage(QWidget):
                 self.frames.append({"at": at, "path": str(path), "near": True})
             except ValueError:
                 pass
-        self.begin.setText(lib.stamp(max(0., row["start"])))
-        self.end.setText(lib.stamp(row["end"]))
+        self.begin.setText(lib.stamp(max(0., row["start"]), precise=True))
+        self.end.setText(lib.stamp(row["end"], precise=True))
         term = self.filter.text().strip().casefold()
         matches = {c["at"] for c in record.get("characters", ()) if term and term in c["name"].casefold()}
         self.show_frame(next((i for i, f in enumerate(self.frames) if f["at"] in matches), 0))
@@ -610,7 +618,7 @@ class LibraryPage(QWidget):
                 self.preview.setToolTip("、".join(names))
                 self.preview.setPixmap(pix)
             title = "邻近帧" if frame.get("near") else f"{self.index+1} / {len(self.frames)}"
-            self.frametime.setText(f'{title}    {lib.stamp(frame["at"])}')
+            self.frametime.setText(f'{title}  {lib.stamp(frame["at"], precise=True)}')
 
     def show_board(self):
         from .board import build
@@ -622,6 +630,80 @@ class LibraryPage(QWidget):
                          meta["groups"][0]["frames"])
         except (OSError, ValueError) as exc:
             error(self, exc)
+
+    def sequence_menu(self):
+        menu = QMenu(self)
+        choices = {menu.addAction(name): n for name, n in (
+            ("抽看 8 帧", 8), ("抽看 16 帧", 16), ("逐帧核对短片段", None))}
+        action = menu.exec(self.sequence.mapToGlobal(self.sequence.rect().bottomLeft()))
+        if action and self.selected:
+            self.show_sequence(choices[action])
+
+    def show_sequence(self, count):
+        from .board import source_group
+        try:
+            lo, hi = lib.seconds(self.begin.text()), lib.seconds(self.end.text())
+        except ValueError as exc:
+            return error(self, exc)
+        record, scope, home = self.selected, self.scope, self.window.home
+        self.sequence.setProperty("reading", True)
+        self.sequence.setEnabled(False)
+        self.sequence.setText("读取中…")
+
+        def decode():
+            with closing(lib.connect(home, readonly=True)) as db:
+                group = source_group(db, scope, record["id"], lo, hi, count)
+            return [(f["at"], QImage.fromData(f.pop("jpeg"))) for f in group["frames"]]
+
+        def ready():
+            self.sequence.setText("原片连看…")
+            self.sequence.setProperty("reading", False)
+            self.sequence.setEnabled(self.selected is not None)
+
+        def show(result):
+            if self.scope is scope and self.selected is record:
+                self.sequence_view(result, count is None)
+
+        background(self, decode, show, ready)
+
+    def sequence_view(self, frames, every_frame):
+        """Keep timestamps readable even when a short interval contains hundreds of frames."""
+        scope, record = self.scope, self.selected
+        dlg = QDialog(self)
+        how = "原片逐帧" if every_frame else "原片抽看"
+        dlg.setWindowTitle(f"{how}  ·  {len(frames)} 帧  ·  点一格查看原片高清帧")
+        grid = QListWidget()
+        grid.setObjectName("sourceFrames")
+        grid.setViewMode(QListWidget.IconMode)
+        grid.setMovement(QListWidget.Static)
+        grid.setResizeMode(QListWidget.Adjust)
+        grid.setUniformItemSizes(True)
+        grid.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        grid.setCursor(Qt.PointingHandCursor)
+        space = self.screen().availableGeometry().size() * .88
+        cols = min(len(frames), max(1, min(4, space.width() // 245)))
+        width = min(384, (space.width() - 44) // cols - 12)
+        grid.setIconSize(QSize(width, width * 9 // 16))
+        grid.setGridSize(grid.iconSize() + QSize(12, 36))
+        for i, (at, image) in enumerate(frames, 1):
+            icon = QIcon(QPixmap.fromImage(image))
+            grid.addItem(QListWidgetItem(icon, f"{i:02}    ·    {lib.stamp(at, precise=True)}"))
+
+        def open_frame(item):
+            if self.scope is scope and self.selected is record:
+                self.high_res(frames[grid.row(item)][0])
+
+        grid.itemClicked.connect(open_frame)
+        grid.itemActivated.connect(open_frame)
+        self.through.textChanged.connect(dlg.reject)
+        dlg.setLayout(box(grid))
+        rows = (len(frames) + cols - 1) // cols
+        dlg.resize(cols * grid.gridSize().width() + 44, min(space.height(), rows * grid.gridSize().height() + 22))
+        try:
+            dlg.exec()
+        finally:
+            self.hd_request = None
+            dlg.deleteLater()
 
     def enlarge(self, image=None, caption=None, cells=None):
         if image is None:
@@ -652,7 +734,7 @@ class LibraryPage(QWidget):
                         try:
                             row = reader.visual_record(self.db, scope, sample["ref"])
                             frame = next(f for f in row["frames"] if f["at"] == sample["at"])
-                            self.enlarge(QPixmap(frame["path"]), "取样原图  ·  " + lib.stamp(sample["at"]))
+                            self.enlarge(QPixmap(frame["path"]), "取样原图  ·  " + lib.stamp(sample["at"], precise=True))
                         except (OSError, ValueError, StopIteration):
                             error(dlg, "这张取样图已不可用，请刷新资料库")
                         return
@@ -666,22 +748,26 @@ class LibraryPage(QWidget):
         finally:
             dlg.deleteLater()
 
-    def high_res(self):
+    def high_res(self, at=None):
         try:
-            at = lib.seconds(self.begin.text())
+            if at is None:
+                at = lib.seconds(self.begin.text())
         except ValueError as exc:
             return error(self, exc)
-        scope, mid, home = self.scope, self.selected["id"], self.window.home
+        scope, record, home = self.scope, self.selected, self.window.home
+        # A slow seek must not reopen a dismissed grid or displace a later pick.
+        request = self.hd_request = object()
 
         def decode():
             with closing(lib.connect(home, readonly=True)) as db:
-                return reader.frame(db, scope, mid, at, hd=True)
+                return reader.frame(db, scope, record["id"], at, hd=True)
 
         def show(result):
-            if self.scope == scope:
+            if self.hd_request is request and self.scope is scope and self.selected is record:
                 image = QPixmap()
                 image.loadFromData(result[1])
-                self.enlarge(image, "原片 · " + lib.stamp(result[0]))
+                self.enlarge(image, "原片 · " + lib.stamp(result[0], precise=True))
+
         background(self, decode, show)
 
     def stop_audio(self):

@@ -15,6 +15,11 @@ def fraction(covered, total, complete):
     return 1. if complete else min(.9999, round(covered / total, 4))
 
 
+def _group(row, job):
+    preset = row.get("visual_type", "general") if job["kind"] == "visual" else None
+    return job["stage"], row["mode"], job.get("method"), preset
+
+
 def summarize(rows, blocked):
     samples = defaultdict(lambda: [0., 0., 0])
     seconds, unmeasured, running = 0., set(), None
@@ -26,9 +31,9 @@ def summarize(rows, blocked):
             part = job["kind"] + ("_review" if job["review"] else "")
             job["stage"] = part
             job["units"] = job.get("shots") or job["range"][1] - job["range"][0]
-            group = part, row["mode"], job.get("method")
-            if job["elapsed"] and job["progress"] and job["state"] not in ("missing", "noted"):
-                data = samples[group]
+            if (row["pos"] is not None and job["elapsed"] and job["progress"]
+                    and job["state"] not in ("missing", "noted")):
+                data = samples[_group(row, job)]
                 data[0] += job["elapsed"]
                 data[1] += job["progress"] * job["units"]
                 data[2] += job["count"]
@@ -69,7 +74,12 @@ def summarize(rows, blocked):
                 stage["eta"] = None
                 continue
             pending_models |= active
-            elapsed, covered, count = samples[part, row["mode"], job.get("method")]
+            # A long action sequence and a quiet dialogue can cost very different
+            # amounts even with the same preset. Use the active film once measured.
+            if part == "visual" and job["count"] >= 3 and job["progress"] and job["elapsed"]:
+                elapsed, covered, count = job["elapsed"], job["progress"] * units, job["count"]
+            else:
+                elapsed, covered, count = samples[_group(row, job)]
             if covered and count >= 3:
                 eta = (1 - job["progress"]) * units * elapsed / covered
                 job["eta"] = round(eta)

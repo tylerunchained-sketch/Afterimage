@@ -10,6 +10,30 @@ from .test_storage import SyntheticLibrary, jpeg
 
 
 class FocusTests(SyntheticLibrary):
+    def test_visual_estimates_respect_preset_and_current_film(self):
+        def sample(n, preset, elapsed, *, kind="visual", review=False, archived=False):
+            fraction = 1. if n < 3 else .25 if elapsed else 0.
+            job = {"kind": kind, "review": review, "range": [0, 100], "elapsed": elapsed,
+                   "count": 4 if elapsed else 0, "progress": fraction,
+                   "state": "done" if fraction == 1. else "pending"}
+            return {"id": n, "pos": None if archived else n, "mode": "standard",
+                    "visual_type": preset, "jobs": [job]}
+
+        for review in (False, True):
+            rows = [sample(1, "storyboard", 90, review=review),
+                    sample(2, "live_storyboard", 180, review=review, archived=True),
+                    sample(3, "live_storyboard", 0, review=review)]
+            self.assertIsNone(progress.summarize(rows, [])["eta"])
+            rows[1]["pos"] = 2
+            self.assertEqual(progress.summarize(rows, [])["eta"], 180)
+        # A measured first pass must not inherit another film's running speed.
+        rows = [sample(1, "storyboard", 90), sample(3, "storyboard", 5)]
+        rows[1]["jobs"][0]["state"] = "running"
+        self.assertEqual(progress.summarize(rows, [])["eta"], 15)
+        # Audio stays independent of the visual preset.
+        rows = [sample(1, "storyboard", 30, kind="audio"), sample(3, "live", 0, kind="audio")]
+        self.assertEqual(progress.summarize(rows, [])["eta"], 30)
+
     def test_failed_tail_does_not_round_to_complete(self):
         mid = self.add()
         self.db.execute("UPDATE media SET duration=3600 WHERE id=?", (mid,))

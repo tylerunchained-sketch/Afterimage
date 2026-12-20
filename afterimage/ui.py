@@ -43,6 +43,10 @@ QPushButton#suggestion:hover {background:#ffe6ac;border-color:#d6a249;}
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#link:disabled {background:#edf1f3;color:#8997a7;border-color:#e1e7eb;}
 QLineEdit,QSpinBox,QComboBox,QPlainTextEdit,QListWidget,QTextBrowser,QTextEdit {
     padding:7px 10px; border:1px solid #d6dee6; background:white; border-radius:6px; selection-background-color:#126d62;}
+QLineEdit#clipTime {padding:7px 2px;font-family:'Segoe UI';font-size:12px;min-width:90px;}
+QListWidget#sourceFrames {background:#15232f;color:#eef6fa;padding:7px;border:0;border-radius:0;}
+QListWidget#sourceFrames::item:hover {background:#25394a;}
+QListWidget#sourceFrames::item:selected {color:white;background:#126d62;}
 QLineEdit:focus,QSpinBox:focus,QComboBox:focus,QPlainTextEdit:focus {border:1px solid #329781;}
 QComboBox {min-height:20px;padding-right:18px;}
 QComboBox QAbstractItemView,QMenu {padding:5px; background:white;border:1px solid #d4dfe5;selection-background-color:#deefec;selection-color:#075f52;}

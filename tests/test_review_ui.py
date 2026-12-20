@@ -3,8 +3,9 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QMenu, QPlainTextEdit, QPushButton
 
 from afterimage import annotations as user, characters, desktop, library as lib, reader, ui
 from .test_storage import SyntheticLibrary
@@ -33,6 +34,76 @@ class ReviewUI(SyntheticLibrary):
         self.page.through.setText("1")
         self.page.confirm()
         self.app.processEvents()
+
+    def test_source_sheet_ignores_old_results_after_scope_change(self):
+        p = self.page
+        record = p.selected
+        self.assertTrue(p.sequence.isEnabled())
+        with open(p.frames[0]["path"], "rb") as stream:
+            raw = stream.read()
+        answer = [(.5, QImage.fromData(raw))]
+        with patch("afterimage.viewer.background") as launch, patch.object(p, "sequence_view") as show:
+            p.show_sequence(8)
+            self.assertFalse(p.sequence.isEnabled())
+            _, _, complete, ready = launch.call_args.args
+            ready()
+            complete(answer)
+            self.assertIs(p.selected, record)
+            show.assert_called_once_with(answer, False)
+            show.reset_mock()
+            p.show_sequence(None)
+            _, _, complete, ready = launch.call_args.args
+            p.through.setText("1@0.25")
+            ready()
+            complete(answer)
+            self.assertFalse(p.sequence.isEnabled())
+            show.assert_not_called()
+
+    def test_many_source_frames_scroll_to_the_last_time_without_shrinking(self):
+        p = self.page
+        image = QImage(p.frames[0]["path"]).scaled(384, 216)
+        frames = [(n / 25, image) for n in range(96)]
+        states = []
+
+        def select_last():
+            dlg = QApplication.activeModalWidget()
+            QTimer.singleShot(0, dlg, dlg.reject)
+            grid = dlg.findChild(QListWidget, "sourceFrames")
+            last = grid.item(95)
+            grid.scrollToItem(last, QListWidget.PositionAtBottom)
+            rect = grid.visualItemRect(last)
+            states.append((rect.height() > 100, grid.verticalScrollBar().value() > 0, last.text()))
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=rect.center())
+
+        with patch.object(p, "high_res") as hd:
+            QTimer.singleShot(0, select_last)
+            p.sequence_view(frames, True)
+        self.assertEqual(states, [(True, True, "96    ·    00:00:03.800")])
+        hd.assert_called_once_with(3.8)
+
+    def test_last_clicked_source_time_wins_and_can_be_opened_again(self):
+        p = self.page
+        with open(p.frames[0]["path"], "rb") as stream:
+            raw = stream.read()
+        with patch("afterimage.viewer.background") as work, patch.object(p, "enlarge") as show:
+            p.high_res(.25)
+            slow = work.call_args.args[2]
+            p.high_res(.50)
+            work.call_args.args[2]((.50, raw))
+            slow((.25, raw))
+            self.assertEqual(show.call_count, 1)
+            self.assertIn("00:00:00.500", show.call_args.args[1])
+            p.high_res(.50)
+            self.assertEqual(work.call_count, 3)
+            work.call_args.args[2]((.50, raw))
+            self.assertEqual(show.call_count, 2)
+
+    def test_prefilled_times_keep_submillisecond_boundaries(self):
+        p = self.page
+        self.db.execute("UPDATE notes SET start=.083417, end=3.900125")
+        p.confirm()
+        self.assertEqual(lib.seconds(p.begin.text()), .083417)
+        self.assertEqual(lib.seconds(p.end.text()), 3.900125)
 
     def test_hint_no_modal_and_progress_gate(self):
         w, page = self.window, self.page

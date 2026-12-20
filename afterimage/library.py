@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from contextlib import contextmanager
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 HOME = Path(os.environ.get("AFTERIMAGE_HOME") or
@@ -65,22 +66,32 @@ def key(*items):
     return hashlib.sha256(pack(items).encode()).hexdigest()[:24]
 
 
-def stamp(value):
-    m, s = divmod(round(float(value) * 1000), 60000)
+def stamp(value, *, precise=False):
+    """Compact for browsing. Keep source precision in fields used for seeking."""
+    scale = 1_000_000 if precise else 1000
+    m, s = divmod(round(float(value) * scale), 60 * scale)
     h, m = divmod(m, 60)
-    return f"{h:02d}:{m:02d}:{s / 1000:06.3f}"
+    if precise and s % 1000:
+        return f"{h:02d}:{m:02d}:{s / scale:09.6f}".rstrip("0")
+    return f"{h:02d}:{m:02d}:{s / scale:06.3f}"
 
 
 def seconds(value):
     parts = str(value).strip().replace(",", ".").split(":")
     if not 1 <= len(parts) <= 3 or any(not part.isdigit() for part in parts[:-1]):
         raise ValueError("请输入秒数或时:分:秒")
-    result = 0.0
-    for i, part in enumerate(parts):
-        v = float(part)
-        if v < 0 or (i and v >= 60):
-            raise ValueError("时间范围无效")
-        result = result * 60 + v
+    # Convert once, after adding minutes. A second float rounding can cross
+    # a frame boundary (e.g. 01:08.960 used to exceed 68.960).
+    total = Decimal(0)
+    try:
+        for i, part in enumerate(parts):
+            v = Decimal(part)
+            if not v.is_finite() or v < 0 or (i and v >= 60):
+                raise ValueError("时间范围无效")
+            total = total * 60 + v
+    except DecimalException as exc:
+        raise ValueError("请输入秒数或时:分:秒") from exc
+    result = float(total)
     if not 0 <= result < float("inf"):
         raise ValueError("时间必须是非负数")
     return result

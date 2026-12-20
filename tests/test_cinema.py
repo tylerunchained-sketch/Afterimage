@@ -131,6 +131,67 @@ class CinemaTests(SyntheticLibrary):
         self.assertEqual(a[0]["next_shot"]["ref"], self.v + "/1")
         self.assertNotIn("next_shot", str(self.cli("shots", "钢琴然后落日", through="2")["items"]))
 
+    def test_scan_pages_count_distinct_sources_without_losing_mark_visibility(self):
+        self.db.execute("UPDATE media SET duration=12")
+        self.replace_text("窗外有风。" * 14 + "桌边放着钢琴。" + "周围一片昏暗。" * 15, cuts=[2.])
+        self.append(1, 4, 8, "落日映红海面。")
+        self.append(2, 8, 12, "钢琴旁有雨伞。")
+        later = reader.Scope("甲", 2)
+        annotations.mark(self.db, later, self.ref, "小熊", 0., .5, .5)
+        annotations.check(self.db, later, self.ref, "correction", "乐器是电子琴")
+        words = "桌边钢琴然后落日"
+        normal = self.cli("shots", words)["items"]
+        self.assertTrue(any("next_shot" in x for x in normal))
+        ordered = list(dict.fromkeys(part["ref"] for row in normal
+                                     for part in (row, row.get("next_shot")) if part))
+        scan = self.cli("shots", words, "--scan")
+        self.assertIn("定位", scan["notice"])
+        self.assertEqual([r["ref"] for r in scan["items"]], ordered)
+        self.assertIsNone(scan["next_offset"])
+        self.assertNotIn("小熊", str(scan))
+        self.assertNotIn("电子琴", str(scan))
+        for i, row in enumerate(scan["items"]):
+            part = self.cli("shots", words, "--scan", "--limit", "1", "--offset", str(i))
+            self.assertEqual(part["items"], [row])
+            self.assertEqual(part["next_offset"], i+1 if i+1 < len(ordered) else None)
+            self.assertLessEqual(len(row["text"]), 56)
+            self.assertFalse({"next_shot", "cuts", "changes", "matched", "frames"} & row.keys())
+        self.assertNotIn("落日", str(self.cli("shots", words, "--scan", through="1@7.99")))
+        shown = self.cli("shots", "小熊", "--scan", through="2")["items"][0]
+        self.assertEqual(shown["characters"][0]["name"], "小熊")
+        self.assertIn("电子琴", shown["user_check"]["comment"])
+        self.assertEqual((shown["id"], shown["episode"], shown["start"], shown["end"]), (self.mid, 1, 0, 4))
+
+    def test_colloquial_clues_distinguish_pose_from_camera_and_setting(self):
+        self.replace_text("低机位镜头，卧室。床上两个枕头，一群鸟飞过。")
+        for q, label in (("垂眼", "低头"), ("躺着", "躺卧"), ("很多人", "人群")):
+            for hit in self.cli("shots", q)["items"]:
+                self.assertNotIn(label, hit["matched"])
+        self.replace_text("左侧儿童身体前倾，眉头紧锁，目光低垂。")
+        words = "记得左边有个小孩，弯腰低下了头，皱着眉"
+        hit = self.cli("shots", words)["items"][0]
+        self.assertTrue({"左侧", "孩子", "俯身", "皱眉", "低头"} <= set(hit["matched"]))
+
+    def test_neighbor_support_stays_local_and_does_not_merge_unordered_words(self):
+        self.db.execute("UPDATE media SET duration=16")
+        self.replace_text("蓝色长椅。")
+        self.append(1, 4, 8, "没有其他物件。")
+        self.append(2, 8, 12, "蓝色长椅。")
+        self.append(3, 12, 16, "两把雨伞。")
+        for cutoff in ("1@12", "1@14"):
+            rows = self.cli("shots", "长椅和雨伞", through=cutoff)["items"]
+            self.assertEqual(rows[0]["ref"], self.ref)
+            self.assertTrue(all("雨伞" not in it["matched"] for it in rows))
+        items = self.cli("shots", "长椅和雨伞")["items"]
+        hits = [r for r in items if "长椅" in r["text"]]
+        self.assertEqual([r["ref"] for r in hits], [self.v + "/2", self.ref])
+        self.assertNotIn("雨伞", hits[0]["matched"])
+        self.assertTrue(all("next_shot" not in x for x in items))
+        self.assertEqual(self.cli("shots", "长椅和雨伞", "--search", "长椅")["items"][0]["ref"], self.ref)
+        self.db.execute("UPDATE notes SET start=13 WHERE n=3")
+        hits = [r for r in self.cli("shots", "长椅和雨伞")["items"] if "长椅" in r["text"]]
+        self.assertEqual(hits[0]["ref"], self.ref)
+
     def test_focus_lighting_and_clothes_remain_search_hints(self):
         self.replace_text("红色行人信号灯亮着，斑马线上两人相拥。蓝发女子穿红衣。")
         self.append(1, 4, 8, "前景是肩膀，焦点转移到虚化背景里的男人。")
@@ -144,6 +205,23 @@ class CinemaTests(SyntheticLibrary):
         self.replace_text("背景没有明显虚化，未出现过肩镜头。")
         self.assertFalse(self.cli("shots", "虚化", "--to", "4")["items"])
         self.assertFalse(self.cli("shots", "过肩", "--to", "4")["items"])
+
+    def test_focus_changes_are_distinct_from_a_gaze_or_a_sharper_image(self):
+        self.db.execute("UPDATE media SET duration=12")
+        self.replace_text("人的目光焦点转移至远方。镜头焦点一直不变。")
+        self.append(1, 4, 8, "窗外天光渐亮，远处的楼房逐渐清晰。")
+        self.append(2, 8, 12, "焦点由桌面转向窗外。前景变得模糊，背景逐渐清晰。")
+        words = "一虚一实，焦点换过去，窗外才清楚起来"
+        hits = self.cli("shots", words)["items"]
+        self.assertEqual(hits[0]["ref"], self.v + "/2")
+        self.assertTrue({"焦点转移", "清晰度变化"} <= set(hits[0]["matched"]))
+        early = self.cli("shots", words, through="1@11")["items"]
+        self.assertTrue(all("焦点转移" not in row["matched"] for row in early))
+        self.assertTrue(any("清晰度变化" in row["matched"] for row in early))
+        self.replace_text("视线的焦点由树转移至窗外，未发生拉焦。只更换焦段。")
+        for row in self.cli("shots", "焦点从前景转到背景", "--to", "4")["items"]:
+            self.assertNotIn("焦点转移", row["matched"])
+            self.assertNotIn("转身", row["unconfirmed"])
 
     def test_all_frames_time_neighbours_and_partial_progress(self):
         self.db.execute("UPDATE media SET duration=12")
