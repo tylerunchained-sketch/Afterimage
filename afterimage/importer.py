@@ -112,10 +112,17 @@ class ImportDialog(QDialog):
         self.ep.setRange(0, 999999)
         self.mode = combo([(lib.LABELS[m], m) for m in lib.MODES])
         self.visual_type = combo([(lib.LABELS[m], m) for m in lib.VISUAL_TYPES])
-        self.visual_type.setToolTip("混合画面选通用。动画侧重动作与细节，动画 · 分镜更关注视角和构图，描述可能较慢。")
-        focus = label("优先写景别、构图和切换。可能更慢，也可能漏掉小动作。", "muted", True)
-        self.visual_type.currentIndexChanged.connect(lambda: focus.setVisible(self.visual_type.currentData() == "storyboard"))
-        focus.hide()
+        self.visual_type.setToolTip("混合画面选通用。想讨论镜头时，可按影片类别选分镜写法。两档都可用。")
+        focus = label("", "muted", True)
+
+        def show_focus():
+            kind = self.visual_type.currentData()
+            focus.setVisible(kind in lib.STORY_TYPES)
+            focus.setText("动画分镜逐图比对动作、构图和形变，记录可能更长。" if kind == "storyboard" else
+                          "真人分镜按镜头合写，关注视线、走位、遮挡和光影。")
+
+        self.visual_type.currentIndexChanged.connect(show_focus)
+        show_focus()
         self.track = combo()
         self.policy = combo([("使用下方字幕", "text"), ("标记缺失，继续分析", "missing"),
                              ("从原声听写", "asr"), ("暂不决定，等待补选", "wait")])

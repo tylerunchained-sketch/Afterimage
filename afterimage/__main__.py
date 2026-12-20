@@ -53,7 +53,7 @@ def parser():
         p.add_argument("--title")
         p.add_argument("--ep", type=int, help="文件夹按此起始集数依次编号")
         p.add_argument("--mode", choices=lib.MODES)
-        p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, help="画面类型，通用、动画、真人或动画分镜")
+        p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, help="画面类型，通用、动画、真人、动画分镜或真人分镜")
         p.add_argument("--track", help="全局音轨索引")
         p.add_argument("--subs", nargs="+", help="字幕文件、#轨道、missing 或 asr")
     cmd("relink", "核对文件内容并重连原片", mid=True).add_argument("path")

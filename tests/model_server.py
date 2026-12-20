@@ -3,6 +3,7 @@ import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -30,6 +31,13 @@ class Handler(BaseHTTPRequestHandler):
         content = payload["messages"][0]["content"]
         kinds = [p["type"] for p in content[:-1]]
         prompt = content[-1]["text"]
+        if "text" in kinds:
+            tags = content[:-1:2]
+            if kinds != ["text", "image_url"] * len(tags) or not all(
+                    re.fullmatch(rf"图{i}（片段内\d+\.\d{{3}}秒）", tag["text"]) for i, tag in enumerate(tags, 1)):
+                self.send_error(400)
+                return
+            kinds = kinds[1::2]
         if len(payload["messages"]) != 1 or len(set(kinds)) != 1 or "外面下雨" in prompt:
             self.send_error(400)
             return

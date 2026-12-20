@@ -159,3 +159,31 @@ class CinemaTests(SyntheticLibrary):
         execute(parser().parse_args(["--home", str(self.home), "edit", str(self.mid), "--type", "storyboard"]))
         self.assertEqual(reader.visual_record(self.db, self.scope, self.ref)["evidence"]["raw"], "测试")
         self.assertEqual(len(board.build(self.db, self.scope, [self.ref])[1]["groups"][0]["frames"]), 4)
+
+    def test_film_specific_requests_bind_times_to_actual_images(self):
+        spec = {"model": "fixture"}
+        images = [(15.02, b"one"), (16.33, b"two")]
+
+        def request(kind):
+            return models.build_request(spec, "visual", 15, 17, images, visual_type=kind)["messages"][0]["content"]
+
+        original = request("animation")
+        self.assertIn("0.020、1.330", original[-1]["text"])
+        self.assertNotEqual(original, request("live"))
+        for kind, topic, other in (("storyboard", "动画", "真人影片"), ("live_storyboard", "真人影片", "动画")):
+            parts = request(kind)
+            self.assertEqual(parts[1::2], original[:-1])
+            self.assertEqual([p["text"] for p in parts[:-1:2]], ["图1（片段内0.020秒）", "图2（片段内1.330秒）"])
+            self.assertIn(topic, parts[-1]["text"])
+            self.assertNotIn(other, parts[-1]["text"])
+            self.assertNotIn("各图在片段内", parts[-1]["text"])
+            engine = Mock()
+            engine.ask.return_value = {"raw": "图1：近景。\n图2：闭眼。"}
+            for review in (False, True):
+                result = pipeline.analyze(engine, spec, "visual", 15, 17, images, {"detail_at": 15.02},
+                                          lambda: None, review, visual_type=kind)
+                self.assertEqual(result["visual_prompt"], kind)
+                self.assertEqual(engine.ask.call_args.kwargs["visual_type"], kind)
+                self.assertEqual(result["raw"].splitlines()[1], "图2：闭眼。")
+            opts = parser().parse_args(["add", "film", "--type", kind])
+            self.assertEqual(opts.visual_type, kind)
