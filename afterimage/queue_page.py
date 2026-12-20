@@ -3,10 +3,10 @@ from contextlib import closing
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QMenu, QProgressBar,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QMenu, QMessageBox, QProgressBar,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from . import importer, library as lib, media, progress, worker
+from . import importer, library as lib, locations, media, progress, worker
 from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
 
 COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "deferred": "#846126",
@@ -20,6 +20,7 @@ class QueuePage(QWidget):
         self.db = window.db
         self.rows = []
         self.report = {}
+        self.folder_notice = None
         self.count = label("0%", "number")
         self.summary = label("", "h2", True)
         self.activity = label("", "muted", True)
@@ -276,11 +277,68 @@ class QueuePage(QWidget):
         view.setUpdatesEnabled(True)
         view.blockSignals(False)
         self.selected()
+        self.show_folder_failures(queued)
+
+    def show_folder_failures(self, queued):
+        # Background work may lose a disk after startup. Group the errors across episodes.
+        issues = list(dict.fromkeys(j["error"] for row in queued for j in row["jobs"]
+                      if j["state"] == "failed" and j["error"].startswith(
+                          (locations.MISSING, locations.MISMATCH, "作品目录离线、已被替换或归属不符"))))
+        if not issues:
+            if self.folder_notice:
+                self.folder_notice.close()
+                self.folder_notice.deleteLater()
+                self.folder_notice = None
+            return
+        if self.folder_notice is None:
+            self.folder_notice = self.folder_warning(issues)
+            self.folder_notice.setInformativeText("请接回磁盘或恢复原目录。修复后，选中受影响的影片，右键重试失败项。")
+            self.folder_notice.open()
+        else:
+            self.folder_notice.setText(self.folder_text(issues))
+
+    @staticmethod
+    def folder_text(issues):
+        extra = f"\n另有 {len(issues) - 3} 个目录不可用。" if len(issues) > 3 else ""
+        return "\n\n".join(issues[:3]) + extra
+
+    def folder_warning(self, issues):
+        dialog = QMessageBox(QMessageBox.Warning, "作品资料目录不可用", "", QMessageBox.Ok, self)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(self.folder_text(issues))
+        return dialog
+
+    def check_folders(self):
+        keys = {locations.token(self.db, mid) for mid in self.report["ready"]}
+        issues = []
+        for key in keys:
+            try:
+                locations.check(self.db, key)
+            except (ValueError, OSError) as exc:
+                issues.append(str(exc))
+        if not issues:
+            return True
+        dialog = self.folder_warning(issues)
+        mixed = len(issues) < len(keys)
+        hint = "请接回磁盘，或把改名、移动过的资料目录恢复到上面的位置。请勿新建同名空目录。"
+        if mixed:
+            dialog.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+            dialog.button(QMessageBox.Ok).setText("仍然开始")
+            dialog.setDefaultButton(QMessageBox.Cancel)
+            hint += "\n仍然开始会处理其他影片，目录不可用的任务可能失败。"
+        else:
+            hint += "\n本次未启动处理，进度已保留。修复后再点开始或继续。"
+        dialog.setInformativeText(hint)
+        answer = dialog.exec()
+        dialog.deleteLater()
+        return mixed and answer == QMessageBox.Ok
 
     def run(self):
         try:
             self.refresh()
             if self.report["blocked"] and not self.report["ready"] and not self.resolve_waiting(start=True):
+                return
+            if not self.check_folders():
                 return
             worker.start(self.db)
             self.window.refresh()

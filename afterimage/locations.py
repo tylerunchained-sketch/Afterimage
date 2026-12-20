@@ -11,6 +11,8 @@ from pathlib import Path
 from . import library as lib
 
 MARKER = ".afterimage-work"
+MISSING = "找不到作品资料目录"
+MISMATCH = "作品资料目录的归属标记缺失或不匹配"
 ROOT = "default_work_root"
 TOKEN = re.compile("[0-9a-f]{32}")
 FILE = re.compile(r"(frames|records)/([a-f0-9]{2})/(\2[a-f0-9]{62})\.(jpg|json)")
@@ -92,9 +94,11 @@ def check(db, key, dest=None):
     path = dest if dest is not None else folder(db, key)
     if key:
         marker = path / MARKER
+        if not path.is_dir():
+            raise ValueError(f"{MISSING}。目录可能已改名、移动，或磁盘未连接。\n{path}")
         if (not marker.is_file() or marker.resolve(strict=True) != marker or
                 marker.stat().st_size > 4096 or marker.read_bytes() != _owner(db, key)):
-            raise ValueError(f"作品目录离线、已被替换或归属不符。请接回原磁盘或检查目录。\n{path}")
+            raise ValueError(f"{MISMATCH}。请检查是否为原来的作品目录。\n{path}")
     return path
 
 

@@ -124,6 +124,59 @@ class DesktopTests(FilmCase):
             popup.assert_called_once()
         self.assertEqual(page.current()["id"], a)
 
+    def test_missing_work_directory_stops_before_start_and_can_resume(self):
+        parent = self.root / "资料"
+        parent.mkdir()
+        lib.put(self.db, locations.ROOT, parent)
+        self.add(self.film())
+        page = self.panel().queue
+        moved = parent.rename(self.root / "改名")
+        warnings = []
+
+        def dismiss(dialog):
+            warnings.append(dialog.text() + dialog.informativeText())
+            return QMessageBox.Ok
+
+        with patch.object(worker, "start") as start, patch.object(QMessageBox, "exec", dismiss):
+            page.start.click()
+            start.assert_not_called()
+            self.assertIn(str(parent / "海岸"), warnings[0])
+            self.assertIn("改名", warnings[0])
+            self.assertFalse(worker.status(self.db)["failures"])
+            moved.rename(parent)
+            page.start.click()
+            start.assert_called_once()
+
+    def test_directory_popup_groups_background_failures_and_handles_mixed_queue(self):
+        parent = self.root / "资料"
+        parent.mkdir()
+        lib.put(self.db, locations.ROOT, parent)
+        mid = self.add(self.film())
+        self.add(self.film("other.mkv"), title="其他")
+        page = self.panel().queue
+        original = locations.path_for(self.db, mid)
+        original.rename(parent / "改名")
+        with patch.object(worker, "start") as start, patch.object(QMessageBox, "exec", return_value=QMessageBox.Cancel):
+            page.start.click()
+            start.assert_not_called()
+        with patch.object(worker, "start") as start, patch.object(QMessageBox, "exec", return_value=QMessageBox.Ok):
+            page.start.click()
+            start.assert_called_once()
+        with self.assertRaises(ValueError) as exc:
+            locations.check(self.db, locations.token(self.db, mid))
+        self.db.execute("UPDATE jobs SET state='failed',error=? WHERE media=?", (str(exc.exception), mid))
+        page.refresh()
+        dialog = page.folder_notice
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(dialog.text().count(str(original)), 1)
+        dialog.accept()
+        lib.rearrange(self.db, mid, "first")
+        page.refresh()
+        self.assertFalse(dialog.isVisible())
+        lib.retry(self.db, mid)
+        page.refresh()
+        self.assertIsNone(page.folder_notice)
+
     def test_missing_model_pause_and_deferred_recovery(self):
         self.add(self.film())
         cfg = fixture(self.root)
