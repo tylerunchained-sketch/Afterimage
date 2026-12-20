@@ -7,6 +7,35 @@ from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_listening_quotes_warn_on_read_only_and_never_turn_into_captions(self):
+        self.add(self.film(), subs=lib.ASR)
+        lib.put(self.db, "intent", "run")
+        quoted = "很轻的呼吸声。" * 21 + "随后有人说“回头”。"
+        cut = '{"声音": "' + "轻响。" * 41 + "00:00-00:05 一声低响"
+        raw = [quoted, "一声“叮”，接着是脚步。", "男声回答はい。", cut]
+        for kind in ("visual", "audio", "asr"):
+            item = lib.claim(self.db)
+            self.assertEqual(pipeline.kind_for(item), kind)
+            lib.begin_run(self.db, item, {"kind": kind})
+            with lib.transaction(self.db):
+                for n, text in enumerate(raw if kind == "audio" else [quoted]):
+                    body = {"raw": text, "flags": ["输出未完"] if n == 3 else []}
+                    lib.record(self.db, item, n, n, n+1, text[:120], body)
+            lib.finish(self.db, item, "done")
+        scope = reader.Scope("海岸", 1)
+        for notes in (False, True):
+            items = reader.query(self.db, scope, notes=notes)["items"]
+            audio = [r for r in items if r["layer"] == "audio"]
+            self.assertEqual([reader.AUDIO_QUOTE in r.get("flags", []) for r in audio], [True, False, True, False])
+            self.assertEqual(audio[0]["text"], quoted if notes else quoted[:120])
+            self.assertNotIn("source", audio[0])
+            self.assertTrue(all("flags" not in r for r in items if r["layer"] != "audio"))
+            self.assertIn(lib.BAD_CLOCK, audio[3]["flags"])
+            self.assertIn("回听核实", str(audio[3]["flags"]))
+        detail = reader.query(self.db, scope, ref=audio[0]["ref"])["items"][0]
+        self.assertEqual(detail["evidence"], {"raw": quoted, "flags": []})
+        self.assertIsNone(lib.next_task(self.db))
+
     def test_recheck_between_two_shot_rows_does_not_hide_the_second(self):
         question = "图2＋男子手中是什么？\n图3｜有无文字？\n图4：是否转身"
         last = "图5-6｜人脸逐渐隐去，城市夜景变清晰。"

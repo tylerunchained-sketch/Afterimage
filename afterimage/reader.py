@@ -14,6 +14,9 @@ from . import annotations, library as lib
 from .observations import UNCERTAIN, brief, visual_text
 
 UNAVAILABLE = "指定范围内没有可用记录"
+AUDIO_QUOTE = "疑似引语，台词请核对字幕或原声"
+_QUOTE = re.compile(r'[“「『][^”」』\n]{2,}|[ぁ-んァ-ン]{2}|[说喊念问答][了着道出句]*[：:]?\s*["“「『]'
+                    r'|"[^"\s:：][^"\n]+"(?!\s*[:：])')
 
 
 @dataclass(frozen=True)
@@ -134,8 +137,16 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
         result["track"] = row["track"]
         if row["style"]:
             result["style"] = row["style"]
+    # Listening sometimes strays into invented dialogue. Warn on read, including old libraries,
+    # without changing evidence, treating it as a transcript or scheduling more work.
+    raw = row["full_text"] or row["brief"]
+    if row["layer"] == "audio":
+        if _QUOTE.search(raw):
+            flags.append(AUDIO_QUOTE)
+        if "输出未完" in flags:
+            flags.append("听音回答中断，重复和时间点请回听核实")
     if (row["kind"] in ("audio", "asr") and lib.BAD_CLOCK not in flags
-            and lib.outside_clip(row["brief"], row["end"] - row["start"])):
+            and lib.outside_clip(raw, row["end"] - row["start"])):
         flags.append(lib.BAD_CLOCK)
     if flags:
         result["flags"] = flags
@@ -250,14 +261,14 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         json_extract(r.provenance,'$.kind') kind,json_extract(n.body,'$.style') style,
         json_extract(n.body,'$.track') track,json_extract(n.body,'$.flags') flags,
         json_extract(n.body,'$.visible') visible,
+        CASE WHEN r.layer='audio' OR json_extract(r.provenance,'$.kind')='asr'
+             THEN json_extract(n.body,'$.raw') END full_text,
         CASE WHEN r.layer='visual' AND json_extract(n.body,'$.visible') IS NULL
              THEN json_extract(n.body,'$.raw') END unfiltered"""
     if detail:
         fields += ",n.body,r.provenance"
     if notes:
-        fields += """,json_extract(n.body,'$.cuts') cuts,json_extract(n.body,'$.changes') changes,
-            CASE WHEN r.layer='audio' OR json_extract(r.provenance,'$.kind')='asr'
-            THEN json_extract(n.body,'$.raw') END full_text"""
+        fields += """,json_extract(n.body,'$.cuts') cuts,json_extract(n.body,'$.changes') changes"""
     fields += "," + (_REPLACED if version or reviews is not None else "0") + " AS replaced"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"
     picks = _landmarks(db, sql, params, order, offset, limit) if overview else None

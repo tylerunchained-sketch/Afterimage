@@ -541,13 +541,14 @@ class LibraryPage(QWidget):
             text = "用户标记  ·  " + labels + "\n\n" + text
         self.raw.setPlainText(text)
         self.original.setVisible(kind == "visual" and "raw" in evidence)
-        tags = [record["origin"].get("model", ""), record.get("style", ""), record.get("reason", ""),
-                *record.get("flags", []), "跨查询边界" if row.get("overlaps_edge") else ""]
+        tags = [*record.get("flags", []), record["origin"].get("model", ""), record.get("style", ""),
+                record.get("reason", ""), "跨查询边界" if row.get("overlaps_edge") else ""]
         tooltip = record["ref"]
         if kind == "visual":
             tags.append("模型观察，细节请对照取样帧")
         if kind == "audio":
-            tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
+            if reader.AUDIO_QUOTE not in tags:
+                tags.append("听感记录，台词未核实" if evidence.get("method") == "model" else "信号检测")
             changes = evidence.get("level_rises_relative", [])
             if changes:
                 tags.append(f"{len(changes)} 处音量突升")
