@@ -248,6 +248,7 @@ class LibraryPage(QWidget):
     def clear_scope(self):
         self.stop_audio()
         self.scope = self.anchor = self.version = None
+        self.last_shift_search = None
         self.suggestions = []
         self.checking = False
         self.decisions.hide()
@@ -429,6 +430,7 @@ class LibraryPage(QWidget):
             self.checking = False
             self.refresh_checks()
         self.overview, self.anchor, self.version = overview, None, None
+        self.last_shift_search = None
         self.load(0)
 
     def time_filters(self):
@@ -447,6 +449,7 @@ class LibraryPage(QWidget):
         try:
             if dlg.exec() and self.scope is dlg.scope and dlg.ref:
                 self.filter.setText(dlg.words.text().strip())
+                self.last_shift_search = dlg.return_search()
                 self.around(dlg.ref)
         finally:
             dlg.deleteLater()

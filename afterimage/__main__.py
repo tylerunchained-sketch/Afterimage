@@ -126,7 +126,9 @@ def parser():
                        ("shots", "用构图、视角、动作等线索找候选画面，按相关程度排序")):
         p = cmd(name, help, scope=True)
         if name == "shots":
-            p.add_argument("words", help="用一句话描述要找的画面")
+            from .cinema import SHIFTS
+            p.add_argument("words", nargs="?", default="", help="描述要找的画面。只查位移可留空")
+            p.add_argument("--shift", choices=SHIFTS, help="只找多处画面内容共同移向该方向的取样，逐条读取保存的图片")
             p.add_argument("--scan", action="store_true", help="按不同来源返回短摘录，先浏览更多候选，再按编号核实")
         if name != "context":
             p.add_argument("--episodes", type=int, nargs="+")
@@ -234,7 +236,7 @@ def read(db, a):
                         search=a.search, strict=a.strict)
         if c == "shots":
             from .cinema import find
-            return find(db, scope, a.words, scan=a.scan, **opts)
+            return find(db, scope, a.words, scan=a.scan, shift=a.shift, **opts)
         opts.update(layer=a.layer, detail=a.detail, notes=a.notes, ends=a.ends)
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)

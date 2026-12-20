@@ -8,9 +8,10 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolTip
 
-from afterimage import cinema, desktop, library as lib, reader, ui
+from afterimage import cinema, desktop, library as lib, pipeline, reader, ui
 from afterimage.shot_finder import ShotFinder
 from afterimage.timeline import clock_range
+from .test_movement import patterns
 from .test_storage import SyntheticLibrary
 
 
@@ -85,6 +86,16 @@ class TimelineTests(SyntheticLibrary):
         self.assertIn("01:02:03", clock_range([1, 3723, 1, 3780]))
         self.assertIn("00:01.123", clock_range([1, 1.123, 1, 1.345]))
 
+    def wait_finder(self, dlg):
+        loop = QEventLoop()
+        timer = QTimer(dlg)
+        timer.timeout.connect(lambda: loop.quit() if dlg.go.isEnabled() else None)
+        timer.start(15)
+        QTimer.singleShot(4000, loop.quit)
+        loop.exec()
+        timer.stop()
+        self.assertTrue(dlg.go.isEnabled())
+
     def test_shot_finder_real_search_jump_and_clear(self):
         mid, version = self.episode(1, 2)
         self.episode(2, 2)
@@ -96,14 +107,7 @@ class TimelineTests(SyntheticLibrary):
         self.addCleanup(dlg.close)
         dlg.setAttribute(Qt.WA_DontShowOnScreen)
         dlg.show()
-        loop = QEventLoop()
-        timer = QTimer(dlg)
-        timer.timeout.connect(lambda: loop.quit() if dlg.go.isEnabled() else None)
-        timer.start(15)
-        QTimer.singleShot(4000, loop.quit)
-        loop.exec()
-        timer.stop()
-        self.assertTrue(dlg.go.isEnabled())
+        self.wait_finder(dlg)
         self.assertEqual([r["id"] for r in dlg.items], [mid])
         self.assertEqual(dlg.ref, version+"/0")
         self.assertFalse(dlg.image.isNull())
@@ -121,6 +125,56 @@ class TimelineTests(SyntheticLibrary):
         self.assertFalse(dlg.isVisible())
         self.assertTrue(p.board.isHidden())
         self.assertEqual(lib.get(self.db, "intent"), "")
+
+    def test_shift_picker_jump_reopen_and_scope_change(self):
+        _, version = self.episode(1, 2)
+        samples = list(enumerate(patterns((0, 0), (0, 0), (0, -10)), 6))
+        frames = pipeline.store_frames(self.home, samples)
+        self.db.executemany("INSERT INTO frames VALUES(?,?,?,?)",
+                            ((version, 1, at, path) for at, path in frames))
+        page = self.open_page()
+        dlg = ShotFinder(page, page.time_filters())
+        self.addCleanup(dlg.close)
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        dlg.shift.setCurrentIndex(dlg.shift.findData("up"))
+        self.assertIn("可直接", dlg.photo.text())
+        dlg.go.click()
+        self.assertFalse(dlg.shift.isEnabled())
+        self.wait_finder(dlg)
+        self.assertTrue(dlg.shift.isEnabled())
+        self.assertEqual(dlg.ref, version + "/1")
+        self.assertEqual([s["index"] for s in dlg.cells], [2, 3])
+        self.assertIn("向上", dlg.hint.text())
+        self.assertIn("00:07", dlg.caption.text())
+        self.assertFalse(dlg.image.isNull())
+        dlg.jump.click()
+        page.last_shift_search = dlg.return_search()
+        page.around(dlg.ref)
+        self.assertTrue(dlg.cancel.is_set())
+        with patch.object(cinema, "find", side_effect=AssertionError):
+            back = ShotFinder(page, page.time_filters())
+            self.addCleanup(back.close)
+            self.assertEqual(back.ref, dlg.ref)
+            self.assertEqual(back.shift.currentData(), "up")
+            self.assertEqual(back.return_search()[0], page.last_shift_search[0])
+        self.db.execute("UPDATE notes SET brief='新观察' WHERE n=1")
+        changed = ShotFinder(page, page.time_filters())
+        self.addCleanup(changed.close)
+        self.assertFalse(changed.items)
+        changed.words.setText("走廊")
+        changed.shift.setCurrentIndex(changed.shift.findData("left"))
+        changed.go.click()
+        self.wait_finder(changed)
+        self.assertFalse(changed.items)
+        self.assertFalse(changed.text_only.isHidden())
+        changed.text_only.click()
+        self.wait_finder(changed)
+        self.assertEqual(changed.ref, version + "/1")
+        self.assertTrue(changed.text_only.isHidden())
+        self.assertFalse(changed.shift.currentData())
+        page.through.setText("1@6")
+        self.assertIsNone(page.last_shift_search)
 
     def test_shot_pair_displays_two_rows_and_separate_sources(self):
         _, version = self.episode(1, 2)

@@ -8,6 +8,9 @@ from itertools import pairwise
 
 from . import reader
 
+SHIFTS = {"any": "任意方向", "horizontal": "横移", "vertical": "竖移",
+          "left": "向左", "right": "向右", "up": "向上", "down": "向下"}
+
 # Search vocabulary and what actually counts as a clue in an observation. A close face
 # alone is no evidence of distortion. A person's gaze is not the camera's angle.
 _FOCUS = r"(?<!视线)(?<!目光)(?<!视线的)(?<!目光的)(?<!视觉)(?<!注意力)焦点"
@@ -186,10 +189,12 @@ def _excerpt(body, anchors, size):
     return ("…" if left else "") + body[left:left+size] + ("…" if left+size < len(body) else "")
 
 
-def find(db, scope, words, *, limit=8, offset=0, scan=False, **filters):
+def find(db, scope, words, *, limit=8, offset=0, scan=False, shift=None, cancel=None, **filters):
     """Match only the same text and annotations available to this scoped reader."""
     words = words.strip().casefold()
-    if not words or limit is not None and limit < 1 or offset < 0:
+    if shift is not None and shift not in SHIFTS:
+        raise ValueError("请选择画面内容位移的方向")
+    if not (words or shift) or limit is not None and limit < 1 or offset < 0:
         raise ValueError("请描述想找的画面，并检查起点和每页数量")
     duration = bool(_LONG.search(words))
     scene = _LONG.sub(" ", words)
@@ -263,8 +268,8 @@ def find(db, scope, words, *, limit=8, offset=0, scan=False, **filters):
             support[a] = max(support[a], value)
             support[b] = max(support[b], value)
     matches.sort(key=lambda m: scores[m[0]["ref"]] + support[m[0]["ref"]], reverse=True)
-    if scan and links:
-        # Reading a short list should not spend two places on the same source.
+    if (scan or shift) and links:
+        # Show each source only once in compact or displacement results.
         unique = {}
         for match in matches:
             ref = match[0]["ref"]
@@ -273,6 +278,13 @@ def find(db, scope, words, *, limit=8, offset=0, scan=False, **filters):
                 other = links[ref][1]
                 unique[other[0]["ref"]] = other
         matches = list(unique.values())
+    if shift:
+        from . import movement
+        if not words:
+            matches.sort(key=lambda m: bool(movement.CREDITS.search(m[0]["text"])))
+        candidates = (present(m, 54 if scan else 144) for m in matches)
+        return movement.select(db, scope, candidates, shift, offset, limit,
+                               start=filters.get("start", 0.), end=filters.get("end"), cancel=cancel)
     if limit is None:
         limit = len(matches)
     page = matches[offset:offset+limit]
