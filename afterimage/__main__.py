@@ -90,7 +90,9 @@ def parser():
     p.add_argument("--at", type=lib.seconds, help="原片时间")
     p = cmd("board", "把一条或多条画面记录做成标有原片时间的分镜对照图", scope=True)
     p.add_argument("refs", nargs="+", metavar="ref")
-    p.add_argument("--at", type=lib.seconds, help="单条记录，只看离此时间最近的图和前后各一张，可跨切换")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--at", type=lib.seconds, help="单条记录，只看离此时间最近的图和前后各一张，可跨切换")
+    selection.add_argument("--pick", nargs="+", help="每条只看指定的取样图号，从 1 开始，最后一张可写 last")
     p.add_argument("--neighbors", action="store_true", help="包含同版本紧邻记录的边界帧")
     output = p.add_mutually_exclusive_group(required=True)
     output.add_argument("--out", type=Path, help="写入一个新的 JPEG 文件")
@@ -236,7 +238,7 @@ def read(db, a):
         result = {"type": "audio/wav", "start": a.start, "end": a.end}
     elif c == "board":
         from .board import build
-        data, result = build(db, scope, a.refs, at=a.at, neighbors=a.neighbors)
+        data, result = build(db, scope, a.refs, at=a.at, neighbors=a.neighbors, pick=a.pick)
     else:
         at, data = reader.frame(db, scope, a.id, a.at, hd=a.hd, version=a.version)
         result = {"type": "image/jpeg", "at": at}

@@ -175,6 +175,23 @@ class CinemaTests(SyntheticLibrary):
             with self.assertRaises(ValueError):
                 board.build(self.db, self.scope, refs, at=at)
 
+    def test_choose_actual_samples_in_original_order_without_guessing_a_missing_number(self):
+        self.db.execute("UPDATE media SET duration=8")
+        self.append(1, 4, 8, "第二段", [(4., jpeg("orange")), (6., jpeg("blue"))])
+        target = self.root / "两端.jpg"
+        selected = self.cli("board", self.ref, self.v+"/1", "--pick", "last", "1", "1", "--out", str(target))
+        self.assertEqual([[f["index"] for f in g["frames"]] for g in selected["groups"]], [[1, 4], [1, 2]])
+        self.assertIn("省略", selected["notice"])
+        with Image.open(target) as image:
+            self.assertLess(image.width, 600)
+        for bad in (["0"], ["-1"], ["5"], ["bad"]):
+            with self.assertRaises(ValueError):
+                board.build(self.db, self.scope, [self.ref], pick=bad)
+        with self.assertRaises(ValueError):
+            board.build(self.db, reader.Scope("甲", 1, 2), [self.ref], pick=["1"])
+        with self.assertRaises(ValueError):
+            board.build(self.db, self.scope, [self.ref], at=2., pick=["2"])
+
     def test_read_only_offline_output_does_not_overwrite(self):
         Path(lib.medium(self.db, self.mid)["path"]).rename(self.root / "relocated.mkv")
         self.paths[1].rename(self.root / "moved.jpg")

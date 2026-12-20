@@ -86,11 +86,13 @@
 $range = @('--title', '海岸', '--through', '3@12:30')
 .\Afterimage.cmd coverage @range
 .\Afterimage.cmd query @range --overview --limit 16
+.\Afterimage.cmd query @range --layer visual --overview --ends --limit 12
 .\Afterimage.cmd query @range --episodes 1 3 --search '雨伞'
 .\Afterimage.cmd query @range --episodes 2 --layer subtitles --from 04:12 --to 04:24
 .\Afterimage.cmd query @range --episodes 2 --layer visual --from 04:12 --to 04:24 --notes
 .\Afterimage.cmd shots '远处的人很小，突然切到眼睛特写' @range --limit 5
 .\Afterimage.cmd board '版本/序号' @range --neighbors --out '分镜对照.jpg'
+.\Afterimage.cmd board '版本/序号' @range --pick 1 last --out '首尾核实.jpg'
 .\Afterimage.cmd checks @range
 .\Afterimage.cmd cast @range
 ```
