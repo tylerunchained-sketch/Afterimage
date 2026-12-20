@@ -1,0 +1,162 @@
+"""Timeline interaction and optional corrections on synthetic records."""
+import os
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton, QToolTip
+
+from afterimage import desktop, library as lib, reader, ui
+from afterimage.timeline import clock_range
+from .test_storage import SyntheticLibrary
+
+
+class TimelineTests(SyntheticLibrary):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        ui.app_style(cls.app)
+
+    def episode(self, ep, count=99, title="甲"):
+        mid = self.add(title, ep)
+        self.record(mid, "red", "black")
+        self.db.execute("UPDATE media SET duration=? WHERE id=?", (count*6, mid))
+        version = self.db.execute("SELECT version FROM jobs WHERE media=? AND layer='visual'", (mid,)).fetchone()[0]
+        with lib.transaction(self.db):
+            for i in range(1, count):
+                text = ("走廊" if i % 2 else "海边") + f"画面 {i}"
+                self.db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
+                                (version, i, 6*i, 6*i+4, text, lib.pack({"raw": text})))
+        return mid, version
+
+    def open_page(self, scope="1"):
+        w = self.w = desktop.Window(self.home)
+        self.addCleanup(w.db.close)
+        self.addCleanup(w.close_panel)
+        w.setAttribute(Qt.WA_DontShowOnScreen)
+        w.resize(1000, 680)
+        w.show()
+        w.timer.stop()
+        w.switch(1)
+        p = w.library
+        p.through.setText(scope)
+        p.confirm()
+        self.app.processEvents()
+        return p
+
+    def test_page_bounds_overlap_and_filtered_scope(self):
+        mid, version = self.episode(1, 42)
+        self.episode(2, 80)
+        self.episode(3)
+        self.episode(1, title="乙")
+        self.db.execute("UPDATE notes SET end=250 WHERE version=? AND n=1", (version,))
+        scope = reader.Scope.parse("甲", "2@01:30")
+        def pages(**args):
+            return reader.query(self.db, scope, limit=40, page_index=True, **args)
+        self.assertEqual(pages()["pages"], [[1, 0, 1, 250], [1, 240, 2, 88]])
+        self.assertEqual(pages(mid=mid)["pages"][-1], [1, 240, 1, 250])
+        self.assertEqual(pages(episodes=[2])["pages"], [[2, 0, 2, 88]])
+        self.assertEqual(pages(search="海边")["pages"], [[1, 12, 2, 88]])
+        self.assertEqual(pages(layer="audio")["pages"], [])
+        self.assertEqual(pages(version=version, start=251)["pages"], [])
+        self.assertEqual(pages(start=8, end=14, strict=True)["pages"], [])
+        self.assertEqual(len(pages(overview=True)["pages"]), 1)
+        self.assertEqual(pages(offset=440)["offset"], 40)
+        self.assertEqual(pages(offset=440)["items"][0]["start"], 240)
+        self.assertNotIn("pages", reader.query(self.db, scope))
+        self.assertIn("01:02:03", clock_range([1, 3723, 1, 3780]))
+        self.assertIn("00:01.123", clock_range([1, 1.123, 1, 1.345]))
+
+    def test_hover_click_drag_and_keyboard(self):
+        self.episode(1, 951)
+        p = self.open_page()
+        bar = p.timeline
+        self.assertTrue(bar.isVisible())
+        self.assertEqual(bar.maximum(), 23)
+        left = QPoint(1, bar.height()//2)
+        right = QPoint(bar.width()-2, left.y())
+        def move(pos):
+            buttons = Qt.LeftButton if bar.isSliderDown() else Qt.NoButton
+            event = QMouseEvent(QEvent.MouseMove, QPointF(pos), QPointF(bar.mapToGlobal(pos)),
+                                Qt.NoButton, buttons, Qt.NoModifier)
+            QApplication.sendEvent(bar, event)
+        with patch.object(p, "load", wraps=p.load) as load, patch.object(QToolTip, "showText") as tip:
+            move(right)
+            self.assertIn("第 1 集", tip.call_args[0][1])
+            self.assertIn("01:32:00", tip.call_args[0][1])
+            self.assertEqual(bar.value(), 0)
+            self.assertEqual(p.offset, 0)
+            load.assert_not_called()
+            QTest.mouseClick(bar, Qt.LeftButton, pos=right)
+            self.assertEqual(p.offset, 920)
+            self.assertEqual(p.entries[0]["start"], 5520)
+            self.assertFalse(p.forward.isEnabled())
+            self.assertEqual(load.call_count, 1)
+            QTest.mousePress(bar, Qt.LeftButton, pos=right)
+            move(bar.rect().center())
+            move(left)
+            self.assertEqual(p.offset, 920)
+            self.assertIn("00:00", tip.call_args[0][1])
+            self.assertEqual(load.call_count, 1)
+            QTest.mouseRelease(bar, Qt.LeftButton, pos=left)
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(p.offset, 0)
+            self.assertFalse(p.back.isEnabled())
+        QTest.keyClick(bar, Qt.Key_Right)
+        self.assertEqual(p.offset, 40)
+        QTest.keyClick(bar, Qt.Key_End)
+        self.assertEqual(p.offset, 920)
+        p.back.click()
+        self.assertEqual(bar.value(), 22)
+        p.forward.click()
+        self.assertEqual(bar.value(), 23)
+        self.assertIn("01:32:00", p.page.text())
+
+    def test_search_and_scope_clear_mid_drag(self):
+        self.episode(1, 119)
+        self.episode(2, 85)
+        p = self.open_page("2")
+        bar = p.timeline
+        self.assertIn("第 2 集", clock_range(bar.pages[2]))
+        p.filter.setText("走廊")
+        p.search()
+        self.assertEqual(len(bar.pages), 3)
+        p.filter.setText("尚未执行的搜索")
+        p.forward.click()
+        self.assertTrue(p.entries)
+        self.assertTrue(all("走廊" in r["text"] for r in p.entries))
+        QTest.mousePress(bar, Qt.LeftButton, pos=bar.rect().center())
+        p.through.setText("1@20")
+        QTest.mouseRelease(bar, Qt.LeftButton, pos=bar.rect().center())
+        self.assertFalse(bar.isVisible())
+        self.assertFalse(bar.pages)
+        self.assertFalse(p.entries)
+        self.assertFalse(p.scope)
+        self.assertFalse(p.edit_note.isEnabled())
+        p.filter.clear()
+        p.confirm()
+        self.assertFalse(bar.isVisible())
+        self.assertEqual(bar.pages, [[1, 0, 1, 16]])
+        self.assertEqual(p.entries[-1]["end"], 16)
+
+    def test_no_typing_highlight_and_save_separate_correction(self):
+        self.episode(1)
+        p = self.open_page()
+        ref = p.selected["ref"]
+        p.raw.selectAll()
+        def click_tags():
+            dlg = QApplication.activeModalWidget()
+            QTimer.singleShot(0, dlg, dlg.reject)
+            buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+            buttons["动作顺序有误"].click()
+            buttons["漏了镜头"].click()
+            buttons["保存补充"].click()
+        QTimer.singleShot(0, click_tags)
+        p.edit_note.click()
+        row = reader.query(self.db, p.scope, ref=ref)["items"][0]
+        self.assertEqual(row["user_check"]["comment"], "存疑原文「测试」\n动作顺序有误、漏了镜头")
+        self.assertEqual(row["evidence"]["raw"], "测试")
+        self.assertEqual(row["text"], "测试")
+        self.assertFalse(reader.query(self.db, reader.Scope("甲", 1, 30), search="漏了镜头")["items"])

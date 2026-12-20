@@ -178,9 +178,24 @@ def _landmarks(db, sql, params, order, offset, limit):
     return chosen
 
 
+def page_ranges(rows, limit):
+    """A clock range for each page in the exact filtered order, including overlapping cues."""
+    pages = []
+    for i, row in enumerate(rows):
+        ep, a, b = row["episode"], row["start"], row["end"]
+        if i % limit == 0:
+            pages.append([ep, a, ep, b])
+        else:
+            page = pages[-1]
+            if ep == page[0]:
+                page[1] = min(page[1], a)
+            page[2], page[3] = ep, max(b, page[3]) if ep == page[2] else b
+    return pages
+
+
 def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, search=None,
           version=None, ref=None, detail=False, limit=24, offset=0, overview=False, reviews=None,
-          strict=False, notes=False):
+          strict=False, notes=False, page_index=False):
     """Time overlaps stay intact. Progress is applied in SQL before search, grouping or pagination."""
     if limit <= 0 or offset < 0 or start < 0 or end is not None and not start < end:
         raise ValueError("检查时间范围、起始位置和每页数量")
@@ -250,14 +265,21 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         sql += " AND n.rowid IN (SELECT value FROM json_each(?))"
         params.append(lib.pack(picks))
         offset = 0
+    if page_index:
+        times = db.execute(f"SELECT m.ep AS episode,n.start,n.end {sql} ORDER BY {order}", params)
+        pages = page_ranges(times, limit)
+        offset = min(offset, max(0, len(pages) - 1) * limit)
     statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
     rows = db.execute(statement, [scope.episode, scope.at, scope.at, *params, limit + 1, offset]).fetchall()
     result = [_present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
               for row in rows[:limit]]
     for item in result:
         item.update(marks.get(item["ref"], {}))
-    return {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
+    data = {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
             "sampled": bool(picks)}
+    if page_index:
+        data.update(pages=pages, offset=offset)
+    return data
 
 
 def compare(db, scope, ref, at=None):
