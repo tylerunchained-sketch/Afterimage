@@ -8,7 +8,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from afterimage import api_keys, desktop, models, preferences, providers, worker
+from afterimage import api_keys, desktop, models, pipeline, preferences, providers, worker
 from afterimage import library as lib
 from afterimage.__main__ import doctor
 
@@ -93,6 +93,42 @@ class Formats(unittest.TestCase):
                 models.validate({"asr": dict(spec, allow_remote=False)})
             request.assert_not_called()
 
+    def test_transcription_empty_and_malformed_replies(self):
+        for api in ("transcriptions", "deepseek_asr"):
+            spec = dict(providers.PRESETS[0].spec("asr"), api=api)
+            for value in ("", " ", "\n", " ... ", "…", "\u3000"):
+                with self.subTest(api=api, value=value):
+                    result = self.ask("asr", spec, {"text": value, "error": None})[-1]
+                    self.assertEqual(result["raw"], "[未转写出文字]")
+            self.assertEqual(self.ask("asr", spec, {"text": "你好", "error": ""})[-1]["raw"], "你好")
+            for invalid in ({}, {"text": None}, {"text": "x", "error": "failed"}):
+                with self.assertRaises(models.ModelError):
+                    self.ask("asr", spec, invalid)
+
+    def test_invalid_env_key_is_not_a_response_error_or_retried(self):
+        spec = providers.PRESETS[0].spec("visual")
+        engine = models.Engine()
+        with patch.dict(os.environ, OPENAI_API_KEY="mock-value"):
+            engine.select(spec, lambda: None)
+            for value in ("", "a b", "a\n", " abc", "测试"):
+                os.environ["OPENAI_API_KEY"] = value
+                with self.subTest(value=value), patch.object(models.http.client, "HTTPSConnection") as conn:
+                    with self.assertRaises(ValueError):
+                        models.validate({"visual": spec}, files=True)
+                    with self.assertRaises(ValueError), patch("time.sleep") as delay:
+                        pipeline.observe(engine, spec, "visual", 0, 1, [(0, b"x")], lambda: None)
+                    conn.return_value.request.assert_not_called()
+                    delay.assert_not_called()
+
+    def test_invalid_urls_and_key_type(self):
+        spec = providers.PRESETS[0].spec("visual")
+        for url in ("https://example.invalid/a b", "https://example.invalid/\x10", "https://foo\tbar"):
+            with self.assertRaises(ValueError):
+                models.validate({"visual": dict(spec, base_url=url)})
+        spec.pop("key_env")
+        with self.assertRaises(ValueError):
+            models.validate({"visual": dict(spec, key_dpapi=23)})
+
     def test_rejected_request_keeps_service_body_private(self):
         spec = providers.PRESETS[0].spec("audio")
         with patch.object(models.http.client, "HTTPSConnection") as transport, patch.dict(
@@ -122,6 +158,62 @@ class Selection(FilmCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_qwen_workspace_root_controls_key_and_request(self):
+        for name in ("千问 · 国际", "千问 · 北京"):
+            for root in ("https://workspace.invalid/compatible-mode/v1", "http://127.0.0.1:9090/v1"):
+                d = preferences.ConnectionDialog(None, "visual", {})
+                d.source.setCurrentIndex(d.source.findText(name))
+                d.url.setText(root)
+                d.auth.setCurrentIndex(d.auth.findData("env"))
+                spec = d.spec()
+                self.assertEqual(spec["base_url"], root)
+                self.assertEqual(bool(spec.get("allow_remote")), root.startswith("https"))
+                if sys.platform == "win32":
+                    d.auth.setCurrentIndex(d.auth.findData("paste"))
+                    d.key.setText("test-value")
+                    spec = d.spec()
+                    models.validate({"visual": spec}, files=True)
+                    with patch.object(models, "_request", return_value=b'{"choices":[{"message":{"content":"ok"}}]}') as post:
+                        models.Engine().ask(spec, "visual", 0, 1, [(0, b"test")], lambda: None)
+                        self.assertEqual(post.call_args.args[0], root + "/chat/completions")
+                    d.reject()
+                    self.assertFalse(d.key.text())
+
+    def test_defer_unmounted_model_and_reconfirm_on_resume(self):
+        w = desktop.Window(self.home)
+        self.addCleanup(w.db.close)
+        self.addCleanup(w.close_panel)
+        page = w.models
+        cfg = {"audio": {"command": [str(self.root / "not-installed.exe"), "{port}"], "model": "off"},
+               "visual": providers.PRESETS[0].spec("visual"), "defer": ["visual", "audio"]}
+        page.editor.setPlainText(json.dumps(cfg))
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as confirm, patch.dict(
+                os.environ, OPENAI_API_KEY="unit-test"), patch.object(preferences, "error") as error:
+            page.save()
+            error.assert_not_called()
+            confirm.assert_not_called()
+            self.assertEqual(models.settings(self.home), cfg)
+            page.defer("visual")
+            page.save()
+            self.assertIn("https://api.openai.com/v1", confirm.call_args.args[2])
+            self.assertEqual(models.settings(self.home), cfg)
+        with self.assertRaises(ValueError):
+            models.validate(dict(cfg, defer=["visual"]), files=True)
+
+    def test_defer_after_claim_then_recover_interrupted_job(self):
+        mid = self.add(self.film(audio=False))
+        worker.control(self.db, "run")
+        item = lib.claim(self.db)
+        models.save(self.home, {"defer": ["visual"]})
+        self.assertFalse(worker.status(self.db)["interrupted"])
+        with self.assertRaises(lib.Interrupted):
+            pipeline.process(self.db, self.home, item, None, lambda: None)
+        models.save(self.home, fixture(self.root))
+        report = worker.status(self.db)
+        self.assertTrue(report["interrupted"])
+        self.assertEqual(report["ready"], [mid])
+        self.assertEqual(worker.start(self.db, foreground=True)["progress"], 1)
 
     def test_configuration_and_cancelled_save(self):
         w = desktop.Window(self.home)

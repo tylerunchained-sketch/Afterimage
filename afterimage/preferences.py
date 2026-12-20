@@ -158,6 +158,8 @@ class ConnectionDialog(QDialog):
                 result = self.presets[source].spec(self.role) if source in self.presets else {"base_url": root}
                 if api != "chat":
                     result["api"] = api
+            result["base_url"] = root
+            result.pop("allow_remote", None)
             result.pop("key_env", None)
             result.pop("key_dpapi", None)
             if urlsplit(root).hostname not in ("127.0.0.1", "::1", "localhost"):
@@ -190,8 +192,11 @@ class ConnectionDialog(QDialog):
             self.result_spec = self.spec()
         except (ValueError, OSError) as exc:
             return error(self, exc)
-        self.key.clear()
         super().accept()
+
+    def done(self, result):
+        self.key.clear()
+        super().done(result)
 
 
 class ProbeDialog(QDialog):
@@ -284,7 +289,7 @@ class ModelPage(QWidget):
             return False
         for role, (state, pause) in self.rows.items():
             spec = cfg.get(role)
-            text = "沿用声音模型" if role == "asr" else "尚未设置"
+            text = "沿用声音模型" if role == "asr" and cfg.get("audio") else "尚未设置"
             if spec:
                 root = spec.get("base_url")
                 service = next((p.name for p in providers.PRESETS if p.root == root),
@@ -295,7 +300,7 @@ class ModelPage(QWidget):
             inherited = role == "asr" and not spec and "audio" in cfg.get("defer", [])
             pause.setEnabled(not inherited)
             pause.setText("恢复" if role in models.deferred(cfg) else "暂缓")
-            state.setText(text if len(text) < 39 else text[:36] + "…")
+            state.setText(text if len(text) < 50 else text[:47] + "…")
             state.setToolTip(text)
         self.note.setText("草稿尚未保存。试跑和队列仍使用已保存的设置。")
         return True

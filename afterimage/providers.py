@@ -102,9 +102,10 @@ def adapt(spec, payload, media):
 def output(spec, data):
     api = spec.get("api", "chat")
     if api in ("transcriptions", "deepseek_asr"):
-        if "error" in data:
+        if data.get("error") or not isinstance(data.get("text"), str):
             raise ValueError("转写失败")
-        return ("[未转写出文字]" if data["text"] == "" else data["text"]), "stop"
+        text = data["text"]
+        return (text if any(c not in ".…" and not c.isspace() for c in text) else "[未转写出文字]"), "stop"
     if api == "responses":
         status = data["status"]
         if status == "incomplete" and (data.get("incomplete_details") or {}).get("reason") == "max_output_tokens":

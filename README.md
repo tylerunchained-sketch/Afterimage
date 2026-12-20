@@ -10,7 +10,7 @@ Afterimage 把本机视频整理成带时间的画面、声音和字幕记录。
 
 [Windows 下载与版本记录](https://github.com/tylerunchained-sketch/Afterimage/releases) · [为什么做这个项目](docs/story.md) · [使用手册](docs/guide.md) · [接入模型](docs/models.md) · [Agent Skill](skills/afterimage/SKILL.md)
 
-![0.1.0 到 0.8.0，从原文时间线到按动作找镜头、逐帧核对和跨集角色候选。自动化测试从 31 项增至 243 项。](docs/progress.png)
+![0.1.0 到 0.8.0，从原文时间线到按动作找镜头、逐帧核对和跨集角色候选。自动化测试从 31 项增至 249 项。](docs/progress.png)
 
 **没有独立显卡也能用。** 可以只用云端 API 处理新片，也可以只在本机读文本字幕。使用自己的服务账户，资料库仍保存在本机。
 

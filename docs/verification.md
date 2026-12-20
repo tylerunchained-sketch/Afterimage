@@ -2,7 +2,7 @@
 
 在项目根目录运行 `.venv\Scripts\python.exe -m unittest discover -v`。测试使用临时资料库、合成影片和测试专用服务，依赖已有的 FFmpeg 和 FFprobe。无需真实模型、网络账号或个人影片。
 
-0.8.0 共 243 项。普通桌面环境会跳过其中 7 项可选的 OpenCV 运动检查。要覆盖这些检查，可在单独的测试环境安装 `requirements.txt` 以及兼容的 `opencv-python-headless`。Windows 包单独运行[解压验证](build.md)，包括首次启动指南和无桌面的后台执行。
+0.8.0 共 249 项。普通桌面环境会跳过其中 7 项可选的 OpenCV 运动检查。要覆盖这些检查，可在单独的测试环境安装 `requirements.txt` 以及兼容的 `opencv-python-headless`。Windows 包单独运行[解压验证](build.md)，包括首次启动指南和无桌面的后台执行。
 
 ## 自动检查
 

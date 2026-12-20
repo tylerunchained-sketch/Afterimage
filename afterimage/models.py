@@ -121,6 +121,9 @@ def validate(cfg, *, files=False):
             raise ValueError("接口与分析项目不匹配，语音转写接口只能用于听写。")
         if "api_key" in spec or "key_dpapi" in spec and ("key_env" in spec or "command" in spec):
             raise ValueError("请通过界面填写密钥或使用 key_env，不能同时指定多种密钥。")
+        if "key_dpapi" in spec and not isinstance(spec["key_dpapi"], str):
+            raise ValueError("加密密钥格式无效")
+        check_files = files and kind not in cfg.get("defer", [])
         if api != "chat" and ("command" in spec or spec.get("structured")):
             raise ValueError("该接口不支持自管启动或 Chat 结构化输出")
         if api in ("deepseek_asr", "transcriptions") and spec.get("options"):
@@ -134,7 +137,7 @@ def validate(cfg, *, files=False):
                 path = spec.get(field, "/")
                 if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
                     raise ValueError(f"{field} 需要以 / 开始的本机路径")
-            if files:
+            if check_files:
                 if not Path(cmd[0]).is_file():
                     raise ValueError("找不到自管服务的可执行文件")
                 for token in cmd[1:]:
@@ -146,14 +149,15 @@ def validate(cfg, *, files=False):
             url = urlsplit(spec["base_url"])
             if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
                     or url.username or url.password or url.query or url.fragment
-                    or any(c in spec["base_url"] for c in "\r\n\t<>?#")):
+                    or not spec["base_url"].isprintable()
+                    or any(c.isspace() or c in "<>?#" for c in spec["base_url"])):
                 raise ValueError("服务地址应为 HTTP(S) API 根地址，不能含密钥")
             if url.hostname not in ("localhost", "127.0.0.1", "::1") and spec.get("allow_remote") is not True:
                 raise ValueError("发送影视片段到本机外需用户明确同意并设置 allow_remote")
             if "key_dpapi" in spec:
                 if url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
                     raise ValueError("直接填写密钥时，外部服务请使用 HTTPS")
-                if files and kind not in cfg.get("defer", []):
+                if check_files:
                     api_keys.read(spec)
         for name in ("timeout", "startup", "max_tokens"):
             if name in spec and (type(spec[name]) is not int or spec[name] <= 0):
@@ -162,8 +166,8 @@ def validate(cfg, *, files=False):
         if not isinstance(options, dict) or set(options) & {"messages", "model", "stream", "tools", "prompt",
                                                           "input", "previous_response_id", "conversation"}:
             raise ValueError("options 只用于模型采样参数")
-        if spec.get("key_env") and files and kind not in cfg.get("defer", []) and not os.environ.get(spec["key_env"]):
-            raise ValueError("服务要求的环境变量未设置")
+        if spec.get("key_env") and check_files:
+            api_keys.from_env(spec["key_env"])
     return cfg
 
 
@@ -246,9 +250,7 @@ def _request(url, timeout, data=None, key_env=None):
     conn = client(parts.hostname, parts.port, timeout=timeout)
     headers = {"Content-Type": "application/json"}
     if key_env:
-        key = api_keys.read(key_env) if isinstance(key_env, dict) else os.environ[key_env]
-        if not key.isascii() or not key.isprintable():
-            raise ValueError("API 密钥格式无效")
+        key = api_keys.read(key_env) if isinstance(key_env, dict) else api_keys.from_env(key_env)
         headers["Authorization"] = "Bearer " + key
     if isinstance(data, providers.Upload):
         headers["Content-Type"] = data.content_type
@@ -328,6 +330,9 @@ class Engine:
             route = providers.PATHS[spec.get("api", "chat")]
             buf = _request(self.url.rstrip("/") + route, spec.get("timeout", 120),
                            payload, spec if "key_dpapi" in spec else spec.get("key_env"))
+        finally:
+            self.meter.tick(self.child)
+        try:
             data = json.loads(buf)
             text, finish = providers.output(spec, data)
             raw = text
@@ -337,8 +342,6 @@ class Engine:
                 raise ModelError("模型没有给出可用记录，请核对模型能力和输出长度")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("模型返回格式异常，未记作观察") from exc
-        finally:
-            self.meter.tick(self.child)
         return {"raw": text, **({"response": raw} if raw != text else {}), "finish": finish,
                 "elapsed": round(time.monotonic() - t, 4),
                 "usage": data.get("usage", {})}
