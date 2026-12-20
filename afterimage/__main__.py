@@ -12,7 +12,7 @@ import sys
 from . import __version__, annotations as user, attention, library as lib, media, models, reader, worker
 
 READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "shots", "board",
-        "frame", "sequence", "listen", "checks", "cast")
+        "frame", "sequence", "listen", "checks", "cast", "portraits")
 CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
 
 
@@ -121,9 +121,34 @@ def parser():
     visible_help = "默认沿用本次范围，可按用户要求填写更早的进度，如 3 或 3@12:30"
     p.add_argument("--visible-from", help=visible_help)
     cmd("cast", "本次范围内用户已标明的角色参考图", scope=True).add_argument("--name")
+    index = cmd("index-portraits", "按需为已有取样建立可续跑的本地外观索引，不改观察")
+    index.allow_abbrev = False
+    index.add_argument("--title", required=True, help="作品名，与 works 返回值一致")
+    source = index.add_mutually_exclusive_group(required=True)
+    source.add_argument("--through", help="只处理本次已看到的范围，如 3 或 3@12:30")
+    source.add_argument("--all-imported", action="store_true", help="预处理该作品的已导入范围，不设观看进度，不输出内容")
+    index.add_argument("--detector", type=Path, required=True)
+    index.add_argument("--encoder", type=Path, required=True)
+    index.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    photos = cmd("portraits", "浏览未确认的角色图片，或按已确认参考图找相似画面", scope=True)
+    for action in (index, photos):
+        action.add_argument("--kind", choices=("animation", "live"), required=action is index)
+        action.add_argument("--episodes", type=int, nargs="+")
+        action.add_argument("--from", dest="start", type=lib.seconds, default=0.)
+        action.add_argument("--to", dest="end", type=lib.seconds)
+    photos.add_argument("--name", help="只用当前可见且已确认的这个名字找相似画面")
+    photos.add_argument("--cue", help="找含此称呼的字幕前后几秒，不能据此认定身份")
+    photos.add_argument("--words", help="按画面描述和动作线索进一步筛选并排序")
+    photos.add_argument("--wider", action="store_true", help="按参考图查询时也列依据较弱的相似画面")
+    photos.add_argument("--all-frames", action="store_true", help="按参考图查找时，同一条记录也返回多张匹配图")
+    photos.add_argument("--limit", type=int, default=8)
+    photos.add_argument("--offset", type=int, default=0)
+    photos.add_argument("--out", type=Path, help="把本页做成有序号和时间的图片，另存为新 JPEG")
     p = cmd("mark", "只记录用户已确认的本帧角色，可为人物或动物", scope=True)
     p.add_argument("ref")
-    p.add_argument("--at", type=lib.seconds, required=True, help="取 get 返回的关键帧时间")
+    image = p.add_mutually_exclusive_group(required=True)
+    image.add_argument("--at", type=lib.seconds, help="取 get 返回的关键帧时间")
+    image.add_argument("--pick", type=int, help="这条记录中的取样图号，从 1 开始。可用 portraits 的 pick")
     p.add_argument("--name", required=True)
     p.add_argument("--point", nargs=2, type=float, required=True, metavar=("X", "Y"), help="左上到右下，坐标从 0 到 1")
     p.add_argument("--visible-from", help=visible_help)
@@ -216,6 +241,18 @@ def ingest(args, db=None):
     return {"items": items, "errors": errors}
 
 
+def index_pictures(db, a):
+    """Preprocessing permission is independent of any subsequent reader's progress."""
+    from . import portrait_index, portrait_models
+    scope = reader.Scope.parse(a.title, "end" if a.all_imported else a.through)
+    result = portrait_index.build(db, scope, a.kind,
+                                  lambda: portrait_models.load(a.kind, a.detector, a.encoder, a.device),
+                                  episodes=a.episodes, start=a.start, end=a.end)
+    if a.all_imported:
+        result.pop("regions")
+    return result
+
+
 def read(db, a):
     c = a.command
     if c == "works":
@@ -235,8 +272,19 @@ def read(db, a):
         return user.check(db, scope, a.ref, a.state, a.comment, visible_from=a.visible_from)
     if c == "cast":
         return user.gallery(db, scope, a.name)
+    if c == "portraits":
+        from . import portraits
+        return portraits.find(db, scope, name=a.name, cue=a.cue, kind=a.kind, words=a.words,
+                              wider=a.wider, all_frames=a.all_frames, limit=a.limit, offset=a.offset,
+                              out=a.out, episodes=a.episodes, start=a.start, end=a.end)
     if c == "mark":
-        return user.mark(db, scope, a.ref, a.name, a.at, *a.point, visible_from=a.visible_from)
+        at = a.at
+        if a.pick is not None:
+            frames = reader.visual_record(db, scope, a.ref)["frames"]
+            if not 1 <= a.pick <= len(frames):
+                raise ValueError("取样图号超出这条记录的范围")
+            at = frames[a.pick-1]["at"]
+        return user.mark(db, scope, a.ref, a.name, at, *a.point, visible_from=a.visible_from)
     if c == "unmark":
         return user.withdraw(db, scope, a.ref, a.key)
     if c in ("query", "context", "shots"):
@@ -300,7 +348,7 @@ def execute(a):
         return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track,
                      gpu=a.measure_gpu, visual_type=a.visual_type)
     maintenance = c in ("remove", "reclaim", "relocate")
-    if maintenance and not (home / "catalog.sqlite3").is_file():
+    if (maintenance or c == "index-portraits") and not (home / "catalog.sqlite3").is_file():
         raise FileNotFoundError("尚未建立资料库")
     with closing(lib.connect(home, readonly=c in READ or c == "locations" or (maintenance and a.confirm is None))) as db:
         if c == "locations":
@@ -319,6 +367,8 @@ def execute(a):
             if a.confirm is None:
                 return storage.preview(db, a.title, a.id)
             return storage.remove(db, a.title, a.id, a.confirm, backup=a.backup, no_backup=a.no_backup)
+        if c == "index-portraits":
+            return index_pictures(db, a)
         if c in READ or c in ("review", "check", "mark", "unmark"):
             return read(db, a)
         if c == "add":
@@ -359,6 +409,7 @@ def main():
         else:
             print(lib.pack(result))
         return 1 if isinstance(result, dict) and (result.get("errors") or
+                    args.command == "index-portraits" and not result["complete"] or
                     args.command in ("start", "resume") and result.get("failures")) else 0
     except Exception as exc:
         if sys.stderr:

@@ -1,5 +1,5 @@
 """Optional, user-confirmed reference pictures. The dot belongs to one frame."""
-from PySide6.QtCore import QPointF, Qt, QSize
+from PySide6.QtCore import QPointF, Qt, QSize, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy
 
@@ -30,6 +30,8 @@ def tagged(pixmap, point):
 
 
 class Frame(QLabel):
+    picked = Signal(object)
+
     def __init__(self, picking):
         super().__init__()
         self.image = QPixmap()
@@ -67,6 +69,7 @@ class Frame(QLabel):
         if 0 <= x <= 1 and 0 <= y <= 1:
             self.point = round(x, 6), round(y, 6)
             self.redraw()
+            self.picked.emit(self.point)
 
 
 class Characters(QDialog):

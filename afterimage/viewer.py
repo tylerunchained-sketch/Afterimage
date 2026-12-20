@@ -80,6 +80,8 @@ class LibraryPage(QWidget):
         self.note.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.checks = button("", self.open_checks, "suggestion")
         self.cast = button("角色参考", self.gallery, "link")
+        self.meet = button("认识角色", self.browse_portraits, "link")
+        self.meet.setToolTip("在当前集数和时间内看候选图、匹配已确认的角色，或按字幕中的称呼查找")
         self.mark = button("标角色", lambda: self.gallery(self.frames[self.index]), "link")
         self.mark.setToolTip("在这一帧点选人物或动物并填写名字，其他画面不会自动套用")
         self.checked = button("已看过", lambda: self.feedback("seen"), "primary")
@@ -132,7 +134,7 @@ class LibraryPage(QWidget):
             action.setStyleSheet(action.styleSheet() + "QPushButton {padding:7px 8px;}")
         scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
                               confirm, None, self.folder, self.migrate, self.remove, gap=6),
-                          box(self.note, self.retry, self.cast, self.checks, gap=4), margin=14, gap=6)
+                          box(self.note, self.retry, self.meet, self.cast, self.checks, gap=4), margin=14, gap=6)
         self.finder = button("找镜头", self.find_shots)
         self.finder.setToolTip("用一句话描述构图、视角或动作。在所选集数和时间内查找画面。")
         overview = button("概览", lambda: self.search(True))
@@ -275,6 +277,7 @@ class LibraryPage(QWidget):
         self.checking = False
         self.decisions.hide()
         self.cast.hide()
+        self.meet.hide()
         self.checks.hide()
         self.results.setHorizontalHeaderLabels(["集", "起点", "来源", "观察与原文"])
         self.selected_episodes = []
@@ -306,6 +309,7 @@ class LibraryPage(QWidget):
                 self.episode.addItem("多集对照…", -1)
             self.episode.setToolTip("原片离线时仍可查阅已保存的图文。")
             self.cast.show()
+            self.meet.show()
             self.note.setText(f"可查 {len(items)} 项  ·  跨过观看进度的记录已隐藏")
             self.refresh_checks()
             self.search()
@@ -446,6 +450,21 @@ class LibraryPage(QWidget):
             index = self.index
             self.choose(self.results.currentRow())
             self.show_frame(index)
+
+    def browse_portraits(self):
+        from .portrait_view import PortraitBrowser
+        if not self.scope:
+            return
+        dialog = PortraitBrowser(self)
+        dialog.exec()
+        if self.scope == dialog.scope:
+            if target := dialog.jump:
+                self.around(target["ref"])
+                if self.selected and self.selected["ref"] == target["ref"]:
+                    self.show_frame(target["pick"]-1)
+            elif dialog.changed:
+                self.load(self.offset, navigating=True, focus=self.selected["ref"] if self.selected else None)
+        dialog.deleteLater()
 
     def search(self, overview=False):
         if self.checking:

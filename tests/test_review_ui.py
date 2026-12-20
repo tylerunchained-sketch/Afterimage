@@ -126,6 +126,7 @@ class ReviewUI(SyntheticLibrary):
         page.through.setText("1@3")
         self.assertFalse(page.mark.isVisible())
         self.assertFalse(page.cast.isVisible())
+        self.assertFalse(page.meet.isVisible())
         self.assertFalse(page.entries)
         page.confirm()
         self.assertFalse(page.suggestions)
@@ -166,6 +167,130 @@ class ReviewUI(SyntheticLibrary):
         self.assertEqual(dlg.photo.point, (label["x"], label["y"]))
         dlg.revoke.click()
         self.assertFalse(user.gallery(self.db, scope))
+
+    def test_browsing_portraits_only_saves_checked_images_and_returns_to_exact_frame(self):
+        from afterimage import portrait_index, portrait_view
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            value = work()
+            finished()
+            success(value)
+
+        p = self.page
+        self.assertTrue(p.meet.isVisible())
+        with patch.object(portrait_view, "background", immediate):
+            dlg = portrait_view.PortraitBrowser(p)
+            self.assertIn("index-portraits", dlg.status.text())
+            self.assertFalse(dlg.save.isEnabled())
+            dlg.reject()
+            portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))
+            dlg = portrait_view.PortraitBrowser(p)
+            self.assertEqual(dlg.grid.count(), 3)
+            dlg.grid.setCurrentRow(2)
+            self.assertEqual(dlg.photo.point, [.3, .4])
+            self.assertEqual(user.gallery(self.db, p.scope), {})
+            for i in (0, 1):
+                dlg.grid.item(i).setCheckState(Qt.Checked)
+            dlg.save.click()
+            self.assertEqual(user.gallery(self.db, p.scope), {})
+            dlg.name.setCurrentText("晴")
+            dlg.save.click()
+            self.assertEqual(len(user.gallery(self.db, p.scope)["晴"]), 2)
+            self.assertEqual(dlg.grid.count(), 1)
+            dlg.gallery.setCurrentIndex(dlg.gallery.findData("晴"))
+            dlg.mode()
+            self.assertEqual(dlg.items[0]["status"], "similar")
+            self.assertFalse(dlg.save.isEnabled())
+            dlg.reject()
+
+            def visit(browser):
+                browser.open.click()
+
+            with patch.object(portrait_view.PortraitBrowser, "exec", visit):
+                p.meet.click()
+            self.assertEqual(p.frames[p.index]["at"], 2.)
+            self.assertEqual(len(user.gallery(self.db, p.scope)["晴"]), 2)
+            self.assertEqual(lib.get(self.db, "intent"), "")
+
+    def test_portrait_browser_discards_stale_progress(self):
+        from afterimage import portrait_view
+        with patch.object(portrait_view, "background") as load:
+            dlg = portrait_view.PortraitBrowser(self.page)
+            _, read, complete, ready = load.call_args.args
+            result = read()
+            self.page.through.setText("1@1")
+            ready()
+            complete(result)
+            self.assertFalse(dlg.result())
+            self.assertFalse(dlg.items)
+            self.assertFalse(self.page.meet.isVisible())
+
+    def test_adjusting_one_candidate_keeps_the_new_point_until_confirmed(self):
+        from PySide6.QtCore import QPoint
+        from afterimage import portrait_index, portrait_view
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            value = work()
+            finished()
+            success(value)
+
+        p = self.page
+        portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))
+        with patch.object(portrait_view, "background", immediate):
+            dlg = portrait_view.PortraitBrowser(p)
+            dlg.show()
+            self.app.processEvents()
+            view = dlg.photo
+            x = (view.width() + .5*view.pixmap().width()) / 2
+            QTest.mouseClick(view, Qt.LeftButton, pos=QPoint(round(x), view.height()//2))
+            self.assertEqual(dlg.checked(), [0])
+            self.assertAlmostEqual(view.point[0], .75, places=2)
+            adjusted = view.point
+            self.assertFalse(user.gallery(self.db, p.scope))
+            dlg.grid.setCurrentRow(1)
+            self.assertEqual(view.point, [.3, .4])
+            dlg.grid.setCurrentRow(0)
+            self.assertEqual(view.point, adjusted)
+            self.assertIn("已调整位置", dlg.caption.text())
+            dlg.name.setCurrentText("猫")
+            dlg.save.click()
+            saved, = user.gallery(self.db, p.scope)["猫"]
+            self.assertEqual((saved["x"], saved["y"]), adjusted)
+            self.assertFalse(portrait_view.portraits.find(self.db, p.scope, name="猫")["references"])
+            dlg.reject()
+
+    def test_portraits_offline_and_missing_during_confirmation(self):
+        from pathlib import Path
+        from afterimage import portrait_index, portrait_view
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            value = work()
+            finished()
+            success(value)
+
+        p = self.page
+        portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))
+        with patch.object(portrait_view, "background", immediate), patch.object(portrait_view, "error") as warning:
+            dlg = portrait_view.PortraitBrowser(p)
+            dlg.grid.item(0).setCheckState(Qt.Checked)
+            dlg.grid.item(1).setCheckState(Qt.Checked)
+            dlg.name.setCurrentText("明")
+            missing = dlg.items[1]
+            path = Path(p.frames[missing["pick"]-1]["path"])
+            path.rename(path.with_suffix(".offline"))
+            dlg.save.click()
+            self.assertEqual(len(user.gallery(self.db, p.scope)["明"]), 1)
+            warning.assert_called_once()
+            self.assertIn("已保存 1 张", warning.call_args.args[1])
+            self.assertEqual(dlg.checked(), [1])
+            dlg.search()
+            self.assertIn("不可读", dlg.status.text())
+            self.assertFalse(dlg.save.isEnabled())
+            self.assertEqual(dlg.grid.item(dlg.pictures.index(None)).flags(), Qt.NoItemFlags)
+            dlg.reject()
 
     def test_correction_navigation_and_version(self):
         p = self.page
