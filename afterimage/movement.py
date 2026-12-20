@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 
 from . import board, reader
-from . import library as lib
+from . import locations
 
 CREDITS = re.compile(r"演职员|职员表|制作人员|名单|片尾.{0,6}字幕|滚动.{0,5}(?:字幕|文字)|(?:字幕|文字).{0,6}滚动|黑底白字")
 _W, _H = 128, 80
@@ -69,13 +69,13 @@ def _shift(first, second, live):
 
 def select(db, scope, candidates, direction, offset, limit, *, start, end, cancel):
     """Return one matching pair per record. Never compare across cuts or missing frames."""
-    root = lib.home_of(db) / "frames"
     items, weaker, unreadable = [], [], 0
     stop = None if limit is None else offset + limit
     for item in candidates:
         if cancel and cancel():
             break
         record = reader.visual_record(db, scope, item["ref"])
+        root = locations.check(db, locations.token(db, record["id"])) / "frames"
         frames = [f for f in board._frames(record) if start <= f["at"] and (end is None or f["at"] < end)]
         if all(f["cut_hint"] for f in frames[1:]):
             continue

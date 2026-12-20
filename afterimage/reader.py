@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-from . import annotations, library as lib
+from . import annotations, library as lib, locations
 from .observations import UNCERTAIN, bookends, brief, visual_text
 
 UNAVAILABLE = "指定范围内没有可用记录"
@@ -161,7 +161,7 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False, ends=False)
             result["origin"].pop("focus", None)
         if row["layer"] == "visual":
             result["evidence"]["visible"] = visible
-            root = lib.home_of(db)
+            root = locations.path_for(db, row["media"])
             result["frames"] = [{"at": f["at"], "path": str(root / f["file"])}
                                 for f in db.execute("SELECT at,file FROM frames WHERE version=? AND n=? ORDER BY at",
                                                     (row["version"], row["n"]))]
@@ -372,7 +372,7 @@ def frame(db, scope, mid, at, *, hd=False, version=None):
                      args).fetchone()
     if not row:
         raise ValueError("此时间之前还没有保存的关键帧")
-    return row["at"], lib.home_of(db) / row["file"]
+    return row["at"], locations.path_for(db, mid) / row["file"]
 
 
 def listen(db, scope, mid, start, end, *, version=None):

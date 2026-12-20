@@ -323,7 +323,7 @@ class QueuePage(QWidget):
             for row in rows:
                 try:
                     exists = self.db.execute("SELECT 1 FROM media WHERE path=?", (row["path"],)).fetchone()
-                    lib.enqueue(self.db, **row)
+                    lib.enqueue(self.db, **row, managed=True, save_to=dialog.chosen_root)
                     added += int(not exists)
                 except Exception as exc:
                     failures.append(f'{Path(row["path"]).name} · {exc}')

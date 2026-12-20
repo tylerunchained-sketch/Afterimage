@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from afterimage import desktop, importer, library as lib, models, ui, worker
+from afterimage import desktop, importer, library as lib, locations, manage, models, ui, worker
 from .support import FilmCase
 from .test_worker import fixture
 
@@ -35,6 +35,48 @@ class DesktopTests(FilmCase):
             if time.monotonic() >= deadline:
                 self.fail("desktop condition timed out")
             time.sleep(.03)
+
+    def test_select_default_and_move_library(self):
+        w = self.panel()
+        first, second = self.root / "保存", self.root / "迁往"
+        first.mkdir()
+        second.mkdir()
+        rows, errors = importer.scan([self.film("晴天 01.mkv"), self.film("晴天 02.mkv")])
+        title = rows[0]["title"]
+        self.assertEqual(title, rows[1]["title"])
+
+        def choose(form):
+            with patch.object(importer.QFileDialog, "getExistingDirectory", return_value=str(first)):
+                form.browse.click()
+            self.assertEqual(form.destination.text(), str(first))
+            form.list.setCurrentCell(1, 0)
+            form.accept()
+            return form.result()
+
+        with patch.object(importer.ImportDialog, "exec", choose):
+            w.queue.confirm((rows, errors), [])
+        self.assertEqual(locations.directories(w.db, title), [first / title])
+        next_import = importer.ImportDialog(w.queue, [{**rows[0], "title": "新作"}])
+        self.assertEqual(next_import.destination.text(), str(first))
+        with patch.object(importer.QFileDialog, "getExistingDirectory", return_value=str(second)):
+            next_import.browse.click()
+            next_import.reject()
+        self.assertEqual(locations.default(w.db), first)
+        w.switch(1)
+        self.assertTrue(w.library.migrate.isEnabled())
+        dialog = manage.MoveDialog(w.library, title)
+        self.assertFalse(dialog.apply.isEnabled())
+        with patch.object(manage.QFileDialog, "getExistingDirectory", return_value=str(second)):
+            dialog.pick.click()
+        self.wait_until(lambda: dialog.plan)
+        self.assertEqual(len(dialog.plan["entries"]), 2)
+        self.assertFalse(list(second.iterdir()))
+        dialog.apply.click()
+        self.wait_until(lambda: dialog.outcome)
+        self.assertEqual(dialog.result(), 1)
+        self.assertEqual(locations.directories(w.db, title), [second / title])
+        self.assertEqual(locations.default(w.db), first)
+        self.assertTrue(list((second / title).rglob("*.json")))
 
     def test_import_decisions(self):
         w = self.panel()

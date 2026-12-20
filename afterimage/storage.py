@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import re
 import shutil
@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import tempfile
 
-from . import library as lib
+from . import library as lib, locations
 from .runtime import busy
 
 _TABLES = {
@@ -96,21 +96,61 @@ def _frame(home, relative):
     return path, _identity(s)
 
 
+def _asset(db, relative, *, roots=None):
+    key, name = relative.split("|", 1)
+    base = roots[key] if roots is not None else locations.check(db, key)
+    if not key or name.startswith("frames/"):
+        return _frame(base, name)
+    path = locations.file_path(base, name)
+    locations.verify_dirs(base, path)
+    s = path.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+        raise ValueError("资料文件异常或有其他链接")
+    return path, _identity(s)
+
+
+def _assets(db, selection=None, *, exclude=False):
+    operator = "NOT IN" if exclude else "IN"
+    condition = f"WHERE r.media {operator} (SELECT value FROM json_each(?))" if selection else ""
+    places = {int(k.split("/")[-1]): v for k, v in db.execute(
+        "SELECT name,value FROM control WHERE name GLOB 'place/*'")}
+    files = set()
+    for mid, name in db.execute(
+            "SELECT r.media,f.file FROM frames f JOIN runs r USING(version) " + condition,
+            (selection,) if selection else ()):
+        if name.startswith("records/"):
+            raise ValueError("关键帧误指向文字资料，请检查索引")
+        files.add(places.get(mid, "") + "|" + name)
+    ids = set(json.loads(selection)) if selection else set()
+    for k, name in db.execute("SELECT name,value FROM control WHERE name GLOB 'document/*'"):
+        mid = int(k.split("/")[1])
+        if selection is None or (mid in ids) != exclude:
+            if not name.startswith("records/") or k != f"document/{mid}/{Path(name).stem}":
+                raise ValueError("资料记录路径不符，请检查索引")
+            files.add(places.get(mid, "") + "|" + name)
+    return files
+
+
 def _referenced(db, home, files, exclude=None):
-    """Use the same alias rules at preview, commit and every retry."""
-    # Bound the working set by this selection even when the rest of the library is large.
-    query = "SELECT file FROM frames"
-    if exclude:
-        query += f" WHERE NOT ({_where('frames')})"
     shared = set()
-    for (name,) in db.execute(query, (exclude,) if exclude else ()):
-        if name not in files and not _FRAME.fullmatch(name):
-            alias = Path(os.path.normpath(home / name))
-            if alias.is_relative_to(home):
-                name = alias.relative_to(home).as_posix().lower()
-        if name in files:
-            shared.add(name)
+    for relative in _assets(db, exclude, exclude=True):
+        if relative in files:
+            shared.add(relative)
+        else:
+            key, name = relative.split("|", 1)
+            if not locations.FILE.fullmatch(name):
+                base = locations.folder(db, key)
+                alias = Path(os.path.normpath(base / name))
+                if alias.is_relative_to(base):
+                    shared.add(key + "|" + alias.relative_to(base).as_posix().lower())
     return shared
+
+
+def _journal(db, preview_id, candidates, target=None):
+    entries = [(_JOURNAL + preview_id + "/" + Path(name).stem + "-" + lib.key(name), lib.pack([name, identity, target]))
+               for name, identity in candidates.items()]
+    db.executemany("INSERT INTO control VALUES(?,?)", entries)
+    return entries
 
 
 def _inventory(db, title, ids):
@@ -123,8 +163,20 @@ def _inventory(db, title, ids):
     if not rows:
         raise ValueError("请先选择要管理的作品和集数")
     selection = lib.pack([r["id"] for r in rows])
-    fingerprint, counts, files = _fingerprint(db, selection)
+    tags = {locations.token(db, row["id"]) for row in rows}
+    roots = {tag: locations.check(db, tag) for tag in tags}
+    fingerprint, counts, _ = _fingerprint(db, selection)
+    files = _assets(db, selection)
     shared = _referenced(db, home, files, selection)
+    # A previous migration may still need this exact copy to verify an old
+    # file before reclaiming it. Check again inside the committing transaction.
+    for (value,) in db.execute("SELECT value FROM control WHERE name GLOB 'reclaim/*'"):
+        entry = json.loads(value)
+        if len(entry) == 3 and entry[2] in tags:
+            required = entry[2] + "|" + entry[0].split("|", 1)[1]
+            if required in files and required not in shared:
+                raise ValueError("上次迁移还有旧文件待清理。请接回原盘，关闭占用文件的程序，"
+                                 "在影视资料中点“继续清理”后再操作。")
     protected = _sources(db)
     candidates, kept, missing, unsafe = {}, 0, 0, 0
     for relative in sorted(files):
@@ -132,7 +184,7 @@ def _inventory(db, title, ids):
             kept += 1
             continue
         try:
-            path, signature = _frame(home, relative)
+            path, signature = _asset(db, relative, roots=roots)
             if path in protected:
                 unsafe += 1
                 continue
@@ -144,7 +196,8 @@ def _inventory(db, title, ids):
     plan = {"title": title, "entries": rows, "whole_work": ids is None, "counts": counts,
             "unique_frames": len(candidates), "estimated_frame_bytes": sum(s[2] for s in candidates.values()),
             "shared": kept, "missing": missing, "protected": unsafe}
-    plan["preview_id"] = "remove-" + lib.key(str(home), plan, fingerprint, candidates)
+    plan["locations"] = sorted(map(str, roots.values()))
+    plan["preview_id"] = "remove-" + lib.key(str(home), plan, fingerprint, sorted(files), candidates)
     return plan, selection, fingerprint, files, candidates
 
 
@@ -157,7 +210,7 @@ def preview(db, title, ids=None):
 def _backup(db, parent, selection, fingerprint, files):
     home = lib.home_of(db)
     parent = Path(parent).resolve(strict=True)
-    if parent.is_relative_to(home):
+    if parent.is_relative_to(home) or any((p / locations.MARKER).exists() for p in (parent, *parent.parents)):
         raise ValueError("请把备份另存到资料库之外的文件夹")
     dest = Path(tempfile.mkdtemp(prefix="Afterimage-backup-", dir=parent))
     try:
@@ -172,8 +225,13 @@ def _backup(db, parent, selection, fingerprint, files):
                     or _fingerprint(copy, selection)[0] != fingerprint):
                 raise ValueError("备份资料校验不一致")
         for relative in sorted(files):
-            path, _ = _frame(home, relative)
-            out = dest / relative
+            tag, name = relative.split("|", 1)
+            if name.startswith("records/"):
+                continue  # The backup already contains the original rows, not a link to the export.
+            path, _ = _asset(db, relative)
+            out = dest / name
+            if out.exists() and lib.digest(out) == path.stem == lib.digest(path):
+                continue
             out.parent.mkdir(parents=True, exist_ok=True)
             with path.open("rb") as source, out.open("xb") as target:
                 shutil.copyfileobj(source, target)
@@ -186,12 +244,15 @@ def _backup(db, parent, selection, fingerprint, files):
     return str(dest)
 
 
-def _unlink(path, expected):
-    """On Windows verify and delete through the same handle. Deny writes and renames while checking."""
+@contextmanager
+def _locked(path, expected, *, delete=False):
+    """Windows denies writes and renames through verification and reclamation."""
     if os.name != "nt":
         if lib.digest(path) != path.stem or _identity(path.lstat()) != expected:
             raise ValueError("文件已变化")
-        path.unlink()
+        yield
+        if delete:
+            path.unlink()
         return
     import ctypes as ct
     import msvcrt
@@ -202,7 +263,7 @@ def _unlink(path, expected):
     kernel.CreateFileW.restype = wt.HANDLE
     kernel.SetFileInformationByHandle.argtypes = [wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD]
     # GENERIC_READ | DELETE, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-    handle = kernel.CreateFileW(str(path), 0x80010000, 1, None, 3, 0x00200000, None)
+    handle = kernel.CreateFileW(str(path), 0x80010000 if delete else 0x80000000, 1, None, 3, 0x00200000, None)
     if handle == wt.HANDLE(-1).value:
         raise ct.WinError(ct.get_last_error())
     try:
@@ -215,9 +276,17 @@ def _unlink(path, expected):
         if (_identity(s) != expected or s.st_nlink != 1 or path.resolve(strict=True) != path
                 or hashlib.file_digest(source, "sha256").hexdigest() != path.stem):
             raise ValueError("文件已变化")
+        yield
+        if not delete:
+            return
         disposition = ct.c_ubyte(1)
         if not kernel.SetFileInformationByHandle(handle, 4, ct.byref(disposition), ct.sizeof(disposition)):
             raise ct.WinError(ct.get_last_error())
+
+
+def _unlink(path, expected):
+    with _locked(path, expected, delete=True):
+        pass
 
 
 def pending(db):
@@ -240,10 +309,13 @@ def _reclaim(db, records):
     freed = skipped = failed = 0
     previous = None
     files = {}
-    for key, _ in records:
-        name = key.rsplit("/", 1)[-1]
-        files[key] = f"frames/{name[:2]}/{name}.jpg"
-    candidates = set(files.values())
+    for key, value in records:
+        data = json.loads(value)
+        if len(data) == 5:  # 0.4.1 journal
+            name = key.rsplit("/", 1)[-1]
+            data = [f"|frames/{name[:2]}/{name}.jpg", data, None]
+        files[key] = data
+    candidates = {v[0] for v in files.values()}
     for offset in range(0, len(records), 64):
         with lib.transaction(db):
             # Between batches another connection can publish new references. A write
@@ -256,11 +328,25 @@ def _reclaim(db, records):
             for key, value in records[offset:offset + 64]:
                 if not value or lib.get(db, key) != value:
                     continue
-                relative = files[key]
+                relative, expected, target = files[key]
                 try:
-                    path, current = _frame(home, relative)
-                    if relative not in shared and path not in protected and current == json.loads(value):
-                        _unlink(path, current)
+                    locations.check(db, relative.split("|", 1)[0])
+                except (ValueError, OSError):
+                    failed += 1
+                    continue
+                try:
+                    path, current = _asset(db, relative)
+                    if relative not in shared and path not in protected and current == expected:
+                        if target:
+                            try:
+                                new, identity = _asset(db, target + "|" + relative.split("|", 1)[1])
+                                with _locked(new, identity):
+                                    _unlink(path, current)
+                            except (ValueError, OSError):
+                                failed += 1
+                                continue
+                        else:
+                            _unlink(path, current)
                         freed += current[2]
                     else:
                         skipped += 1
@@ -306,9 +392,10 @@ def remove(db, title, ids, preview_id, *, backup=None, no_backup=False):
         lib.put(db, "last_removal", preview_id)
         for table in ("frames", "notes", "runs", "jobs", "media"):
             db.execute(f"DELETE FROM {table} WHERE {_where(table)}", (selection,))
-        entries = [(_JOURNAL + preview_id + "/" + Path(path).stem, lib.pack(identity))
-                   for path, identity in candidates.items()]
-        db.executemany("INSERT INTO control VALUES(?,?)", entries)
+        for entry in plan["entries"]:
+            prefix = f'document/{entry["id"]}/'
+            db.execute("DELETE FROM control WHERE name=? OR name GLOB ?", (f'place/{entry["id"]}', prefix + "*"))
+        entries = _journal(db, preview_id, candidates)
     result = {"removed": plan["entries"], "backup": saved, "protected": plan["protected"]}
     try:
         result.update(_reclaim(db, entries))

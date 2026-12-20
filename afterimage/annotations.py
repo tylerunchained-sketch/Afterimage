@@ -5,7 +5,7 @@ import json
 import math
 from collections import defaultdict
 
-from . import library as lib
+from . import library as lib, locations
 
 STATES = {"seen": "已看过", "unclear": "仍看不清", "correction": "用户补充", "open": "重新提醒"}
 
@@ -67,6 +67,7 @@ def _append(db, scope, ref, update):
         entry = info.setdefault("annotations", {}).setdefault(f"{version}/{n}", {"end": row["end"]})
         result = update(entry, row["layer"], version, n)
         db.execute("UPDATE media SET info=? WHERE id=?", (lib.pack(info), row["id"]))
+        locations.publish(db, row["id"])
         return result
 
 
@@ -138,7 +139,6 @@ def withdraw(db, scope, ref, key):
 def gallery(db, scope, name=None):
     """Keep every confirmed angle, including stills from an older analysis of the same source."""
     from .reader import _ref
-    root = lib.home_of(db)
     out = defaultdict(list)
     for ref, data in visible(db, scope).items():
         for role in data.get("characters", ()):
@@ -152,5 +152,5 @@ def gallery(db, scope, name=None):
                               scope.episode, scope.at, scope.at)).fetchone()
             if row:
                 out[role["name"]].append({**role, "ref": ref, "id": row["id"], "episode": row["ep"],
-                                          "path": str(root / row["file"])})
+                                          "path": str(locations.path_for(db, row["id"]) / row["file"])})
     return {k: sorted(v, key=lambda x: (x["episode"], x["at"])) for k, v in sorted(out.items())}

@@ -11,7 +11,7 @@ from PySide6.QtGui import QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QDialog, QInputDialog, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit,
                                QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
-from . import annotations as user, attention, library as lib, manage, reader, recheck, storage
+from . import annotations as user, attention, library as lib, locations, manage, reader, recheck, storage
 from .characters import Characters, tagged, visibility_field
 from .timeline import Timeline, clock_range
 from .ui import background, box, button, cell, combo, error, label, panel, table
@@ -40,13 +40,15 @@ class LibraryPage(QWidget):
         self.work.currentIndexChanged.connect(self.changed_title)
         self.folder = button("打开文件夹", self.folder_menu)
         self.folder.setToolTip("查看资料库位置，或在文件夹中选中当前关键帧、原片")
+        self.migrate = button("迁移资料…", self.move_data)
+        self.migrate.setToolTip("更改这部作品及后续新集的资料保存位置，原片不动")
         self.remove = button("删除资料…", self.remove_data)
         self.remove.setStyleSheet("QPushButton:enabled {color:#b34236;} QPushButton:hover:enabled {background:#fff3ef;}")
         self.retry = button("", lambda: manage.retry(self), "link")
         self.retry.hide()
         self.removal = lib.get(self.db, "last_removal")
         self.through = QLineEdit()
-        self.through.setFixedWidth(136)
+        self.through.setFixedWidth(114)
         self.through.setPlaceholderText("集数或“看完”")
         self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。电影通常为第 1 集。整部看完可填“看完”。")
         self.through.textChanged.connect(self.clear_scope)
@@ -125,8 +127,11 @@ class LibraryPage(QWidget):
         self.revisions = button("历史", self.history, "link")
         self.original = button("模型原文", self.show_original, "link")
         self.context = button("看前后", self.around, "link")
+        confirm = button("确认范围", self.confirm, "primary")
+        for action in (confirm, self.folder, self.migrate, self.remove):
+            action.setStyleSheet(action.styleSheet() + "QPushButton {padding:7px 8px;}")
         scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
-                              button("确认范围", self.confirm, "primary"), None, self.folder, self.remove, gap=8),
+                              confirm, None, self.folder, self.migrate, self.remove, gap=6),
                           box(self.note, self.retry, self.cast, self.checks, gap=4), margin=14, gap=6)
         self.finder = button("找镜头", self.find_shots)
         self.finder.setToolTip("用一句话描述构图、视角或动作。在所选集数和时间内查找画面。")
@@ -163,6 +168,7 @@ class LibraryPage(QWidget):
         current = self.work.currentText()
         names = [v["title"] for v in reader.works(self.db)]
         self.remove.setEnabled(bool(names))
+        self.migrate.setEnabled(bool(names))
         self.refresh_pending()
         if names != [self.work.itemText(i) for i in range(self.work.count())]:
             self.work.blockSignals(True)
@@ -186,7 +192,20 @@ class LibraryPage(QWidget):
     def refresh_pending(self):
         pending = storage.pending(self.db)
         self.retry.setVisible(bool(pending))
-        self.retry.setText(f"继续清理 {pending} 张图片…")
+        self.retry.setText(f"继续清理 {pending} 个文件…")
+
+    def move_data(self):
+        try:
+            dialog = manage.MoveDialog(self, self.work.currentText())
+        except (OSError, ValueError) as exc:
+            return error(self, exc)
+        try:
+            if dialog.exec() and dialog.outcome:
+                self.refresh()
+                self.window.refresh()
+                manage.report(self, dialog.outcome)
+        finally:
+            dialog.deleteLater()
 
     def remove_data(self):
         title = self.work.currentText()
@@ -212,7 +231,10 @@ class LibraryPage(QWidget):
 
     def folder_menu(self):
         menu = QMenu(self)
-        menu.addAction("打开资料库文件夹（全部作品共用）").setData(self.window.home)
+        for folder in locations.directories(self.db, self.work.currentText()):
+            if folder != self.window.home:
+                menu.addAction("作品资料  ·  " + str(folder).replace("&", "&&")).setData(folder)
+        menu.addAction("打开资料库索引（旧版共用目录）").setData(self.window.home)
         menu.addSeparator()
         frame = Path(self.frames[self.index]["path"]) if self.frames else None
         source = None
@@ -233,7 +255,7 @@ class LibraryPage(QWidget):
                 error(self, exc)
 
     def reveal(self, path):
-        if path == self.window.home:
+        if path == self.window.home or path.is_dir():
             opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         elif not path.is_file():
             raise ValueError("文件已离线或移动。可以重连原片，也可以打开资料库文件夹。")

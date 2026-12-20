@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from . import library as lib, media, models, recheck, sampling
+from . import library as lib, locations, media, models, recheck, sampling
 from .observations import UNCERTAIN, brief, visual_text
 
 REVISION = 1
@@ -213,6 +213,7 @@ def process(db, home, item, engine, check):
         focus = recheck.pending_plan(db, item)
         if not focus:
             return "noted"
+    locations.check(db, locations.token(db, item["id"]))
     _source(db, item, check)
     if kind == "subtitles":
         _subtitles(db, item, check)
@@ -280,7 +281,14 @@ def process(db, home, item, engine, check):
             # Serialize publishing a file and its reference with reclaiming unreferenced files.
             if not lib.active(db, item):
                 raise lib.Interrupted
-            frames = store_frames(home, payload) if kind == "visual" and payload else []
+            frames = []
+            if kind == "visual" and payload:
+                key = locations.token(db, item["id"])
+                if key:
+                    dest = locations.check(db, key)
+                    frames = [(at, locations.store(dest, data, image=True)) for at, data in payload]
+                else:
+                    frames = store_frames(home, payload)
             text = result.get("visible", result["raw"])
             lib.record(db, item, n, a, b, brief(text), result, time.monotonic() - before,
                        frames=frames, review=follow)

@@ -94,7 +94,10 @@ def _work(db, home):
             except Exception as exc:
                 lib.finish(db, item, "failed", str(exc) or type(exc).__name__)
             else:
-                lib.finish(db, item, outcome or "done")
+                try:
+                    lib.finish(db, item, outcome or "done")
+                except (OSError, ValueError) as exc:
+                    lib.finish(db, item, "failed", f"保存分析记录失败。{exc}")
                 db.execute("""UPDATE media SET urgent=0 WHERE id=? AND NOT EXISTS(
                     SELECT 1 FROM jobs j WHERE j.media=? AND j.state IN ('pending','running')
                     AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent)))""",

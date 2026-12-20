@@ -236,7 +236,9 @@ def _validate(title, ep, mode, track, subs, info):
                 raise ValueError(f"找不到字幕 {source}")
 
 
-def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard", visual_type="general"):
+def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard", visual_type="general",
+            save_to=None, managed=False):
+    from . import locations
     if visual_type not in VISUAL_TYPES:
         raise ValueError("画面类型可选" + "、".join(LABELS[v] for v in VISUAL_TYPES))
     path = str(Path(path).resolve(strict=True))
@@ -250,6 +252,8 @@ def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"
         if row:
             if row["stat"] != stat:
                 raise ValueError("同名文件已变化，请先核实并重连原片")
+            if save_to is not None:
+                put(db, locations.ROOT, locations.parent_dir(db, save_to))
             _restore_position(db, row["id"])
             return row["id"]
         mid = next_id(db, "media")
@@ -259,6 +263,8 @@ def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"
         db.executemany("INSERT INTO jobs(id,media,layer,state) VALUES(?,?,?,?)",
                        [(i, mid, layer, _state(layer, track, subs))
                         for i, layer in enumerate(LAYERS, next_id(db, "jobs"))])
+        if managed or save_to is not None or get(db, locations.ROOT):
+            locations.assign(db, mid, title.strip(), save_to or locations.default(db), remember=save_to is not None)
     return mid
 
 
@@ -306,6 +312,14 @@ def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visu
         db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs, info=:info
                       WHERE id=:id""", new)
         _reset(db, new, layers, False)
+        from . import locations
+        if locations.token(db, mid):
+            if new["title"] != row["title"] and not db.execute(
+                    "SELECT 1 FROM runs WHERE media=? UNION ALL SELECT 1 FROM control WHERE name GLOB ?",
+                    (mid, f"document/{mid}/*")).fetchone():
+                locations.assign(db, mid, new["title"], locations.path_for(db, mid).parent)
+            elif (new["title"], new["ep"], new["mode"]) != (row["title"], row["ep"], row["mode"]):
+                locations.publish(db, mid)
 
 
 def _restore_position(db, mid):
@@ -478,5 +492,7 @@ def finish(db, item, state, error=""):
             state = "pending"
         if state == "done":
             db.execute("UPDATE runs SET complete=1 WHERE version=?", (item["version"],))
+            from . import locations
+            locations.publish(db, item["id"], item["version"])
         db.execute("UPDATE jobs SET state=?,error=? WHERE id=? AND state='running'",
                    (state, error, item["job"]))

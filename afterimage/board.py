@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from . import library as lib, reader
+from . import library as lib, locations, reader
 
 _WIDTH, _GAP, _BAR = 384, 4, 27
 _HEIGHT_LIMIT = 65500
@@ -65,7 +65,7 @@ def _sequence(db, scope, ref, at, neighbors, pick):
     if at is not None:
         i = next(i for i, f in enumerate(frames) if f.get("nearest"))
         frames = frames[max(0, i-1):i+2]
-    return {"ref": ref, "episode": item["episode"], "frames": frames,
+    return {"ref": ref, "id": item["id"], "episode": item["episode"], "frames": frames,
             "superseded": bool(item.get("superseded"))}
 
 
@@ -114,7 +114,6 @@ def _render(db, groups, interactive, *, pick=False, original=False):
     draw = ImageDraw.Draw(sheet)
     compact = interactive and not single
     font = ImageFont.load_default(size=20 if compact else (15 if single else 14))
-    root = lib.home_of(db) / "frames"
     line = 0
     for no, group in enumerate(groups, 1):
         for i, f in enumerate(group["frames"]):
@@ -127,6 +126,8 @@ def _render(db, groups, interactive, *, pick=False, original=False):
                     path = BytesIO(f.pop("jpeg"))
                 else:
                     path = Path(f.pop("path"))
+                    key = locations.token(db, group["id"])
+                    root = locations.check(db, key) / "frames"
                     if not path.resolve().is_relative_to(root):
                         raise ValueError("关键帧不在本资料库图片目录内")
                 with Image.open(path, formats=("JPEG",)) as image:

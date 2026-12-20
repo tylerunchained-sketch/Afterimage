@@ -50,6 +50,7 @@ def parser():
         p = cmd(name, help, mid=name == "edit")
         if name == "add":
             p.add_argument("paths", nargs="+")
+            p.add_argument("--save-to", type=Path, help="新作品保存根目录。成功导入后记作默认，已有条目不迁移")
         p.add_argument("--title")
         p.add_argument("--ep", type=int, help="文件夹按此起始集数依次编号")
         p.add_argument("--mode", choices=lib.MODES)
@@ -79,9 +80,16 @@ def parser():
     how = p.add_mutually_exclusive_group()
     how.add_argument("--backup", type=Path, help="在此目录新建并校验独立备份")
     how.add_argument("--no-backup", action="store_true", help="永久删除，不留备份")
-    p = cmd("reclaim", "核对或重试此前已确认删除但仍被占用的图片")
+    p = cmd("reclaim", "核对或重试此前已确认清理但仍被占用的文件")
     p.allow_abbrev = False
-    p.add_argument("--confirm", help="来自本次图片清理预览的 preview_id")
+    p.add_argument("--confirm", help="来自本次文件清理预览的 preview_id")
+    p = cmd("locations", "显示资料保存位置和新作品默认目录")
+    p.add_argument("--title")
+    p = cmd("relocate", "预览整部作品的资料迁移，确认后复制、校验并清理独占旧文件")
+    p.add_argument("--title", required=True)
+    p.add_argument("--to", type=Path, required=True)
+    p.add_argument("--confirm", help="本次预览返回的 preview_id")
+    p.allow_abbrev = False
     cmd("coverage", "查看可见范围内的集数与资料覆盖", scope=True)
     cmd("versions", "查看指定条目的历史分析和复核版本", scope=True, mid=True)
     cmd("get", "读取单条原始记录和图像路径", scope=True).add_argument("ref")
@@ -185,6 +193,7 @@ def doctor(home, cfg=None):
 
 
 def ingest(args, db=None):
+    from . import locations
     items, errors = [], []
     for index, path in enumerate(media.videos(args.paths)):
         try:
@@ -196,10 +205,11 @@ def ingest(args, db=None):
             exists = db.execute("SELECT id FROM media WHERE path=?", (str(path),)).fetchone()
             mid = lib.enqueue(db, path, args.title or title, args.ep + index if args.ep is not None else ep, info,
                               track=args.track, subs=media.sources(args.subs, info), mode=args.mode or "standard",
-                              visual_type=args.visual_type or "general")
+                              visual_type=args.visual_type or "general", managed=True, save_to=args.save_to)
             row = lib.medium(db, mid)
             items.append({"id": mid, "title": row["title"], "ep": row["ep"], "existing": bool(exists),
                           "visual_type": json.loads(row["info"]).get("visual_type", "general"),
+                          "directory": str(locations.path_for(db, mid)),
                           "needs_subtitles": not json.loads(row["subs"])})
         except Exception as exc:
             errors.append({"path": str(path), "error": str(exc)})
@@ -289,10 +299,19 @@ def execute(a):
         from .pipeline import probe
         return probe(home, a.path, a.kind, a.start, a.end, a.mode, a.track,
                      gpu=a.measure_gpu, visual_type=a.visual_type)
-    maintenance = c in ("remove", "reclaim")
+    maintenance = c in ("remove", "reclaim", "relocate")
     if maintenance and not (home / "catalog.sqlite3").is_file():
         raise FileNotFoundError("尚未建立资料库")
-    with closing(lib.connect(home, readonly=c in READ or (maintenance and a.confirm is None))) as db:
+    with closing(lib.connect(home, readonly=c in READ or c == "locations" or (maintenance and a.confirm is None))) as db:
+        if c == "locations":
+            from . import locations
+            paths = [str(p) for p in locations.directories(db, a.title)] if a.title else []
+            return {"default": str(locations.default(db)), "directories": paths}
+        if c == "relocate":
+            from . import relocate
+            if a.confirm is None:
+                return relocate.preview(db, a.title, a.to)
+            return relocate.move(db, a.title, a.to, a.confirm)
         if maintenance:
             from . import storage
             if c == "reclaim":

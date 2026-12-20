@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QLineEdit,
                                QListWidget, QListWidgetItem, QSpinBox, QVBoxLayout)
 
-from . import library as lib, media
+from . import library as lib, locations, media
 from .ui import box, button, cell, combo, error, label, panel, table
 
 
@@ -134,6 +134,17 @@ class ImportDialog(QDialog):
         form.addRow("作品名", self.title)
         form.addRow("集数", box(self.ep, label("档位"), self.mode, label("画面类型"), self.visual_type, gap=7))
         form.addRow("", focus)
+        if not self.editing:
+            self.db = parent.db
+            self.chosen_root = None
+            self.destination = QLineEdit()
+            self.destination.setMinimumWidth(100)
+            self.destination.setReadOnly(True)
+            self.browse = button("选择目录…", self.choose_root)
+            self.root_hint = label("", "small", True)
+            self.title.textChanged.connect(self.show_root)
+            form.addRow("资料保存位置", box(self.destination, self.browse, gap=6))
+            form.addRow("", self.root_hint)
         form.addRow("音轨", self.track)
         form.addRow("字幕", self.policy)
         self.subs = QListWidget()
@@ -159,6 +170,27 @@ class ImportDialog(QDialog):
         self.list.setCurrentCell(0, 0)
         if extra_subs:
             self.add_subs(extra_subs)
+
+    def show_root(self):
+        keys = locations.existing(self.db, self.title.text().strip())
+        folder = locations.folder(self.db, keys[0]) if keys else None
+        root = self.chosen_root or (folder.parent if folder else locations.default(self.db))
+        self.destination.setText(str(root))
+        self.destination.setToolTip(str(root))
+        self.destination.setCursorPosition(len(str(root)))
+        if self.chosen_root:
+            message = "本批新增条目使用此目录，按作品分文件夹。导入成功后设为默认，已有资料不动。"
+        elif folder:
+            message = f"新集沿用已有目录「{folder.name}」。更换目录将用于本批新增条目。"
+        else:
+            message = "按作品自动建文件夹。同名新集沿用已有位置。选择目录后会记住。"
+        self.root_hint.setText(message)
+
+    def choose_root(self):
+        path = QFileDialog.getExistingDirectory(self, "选择资料保存位置", self.destination.text())
+        if path:
+            self.chosen_root = Path(path)
+            self.show_root()
 
     def draw_row(self, index):
         row = self.rows[index]
@@ -201,6 +233,8 @@ class ImportDialog(QDialog):
         row = self.rows[index]
         info = row["info"]
         self.title.setText(row["title"])
+        if not self.editing:
+            self.show_root()
         self.ep.setValue(row["ep"])
         self.mode.setCurrentIndex(self.mode.findData(row["mode"]))
         self.visual_type.setCurrentIndex(self.visual_type.findData(row.get("visual_type", "general")))
