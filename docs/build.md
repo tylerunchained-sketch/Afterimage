@@ -18,7 +18,7 @@ $py = '.\build\packenv\Scripts\python.exe'
 
 ```powershell
 & $py packaging\smoke.py 'D:\Test\Afterimage'
-Get-FileHash .\Afterimage-0.7.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Afterimage-0.8.0-windows-x64.zip -Algorithm SHA256
 ```
 
 第二条命令从下载目录运行，与同版 SHA256SUMS.txt 的对应行核对。摘要用于核对文件完整性，不能替代发布者签名。更多测试和选装 OpenCV 的范围见[验证说明](verification.md)。
@@ -28,4 +28,4 @@ Get-FileHash .\Afterimage-0.7.0-windows-x64.zip -Algorithm SHA256
 1. 核对待公开分支的历史、提交者信息和文件清单。不要上传整个工作目录。日常资料库、私人实测、个人配置、虚拟环境及模型均不属于源码。
 2. 在另一份解压目录核对首次使用、模型未接入的提示、Agent 指引和含空格的中文路径。最好再用无开发环境的干净 Windows 设备检查。代码签名需由发布者提供可信证书。
 3. 检查 [第三方组件](third-party.md)的版本、许可、源码与构建脚本链接。每次更换轮子或运行库后重新核对。保留对应源码的下载渠道。
-4. 选择与验证提交一致的标签，如 `v0.7.0`。GitHub Release 附 Windows、对应源码、Skill 和 SHA256SUMS.txt，清楚说明外部依赖、签名情况和已知局限。GitHub 自动生成的 Source code 不含可执行程序。
+4. 选择与验证提交一致的标签，如 `v0.8.0`。GitHub Release 附 Windows、对应源码、Skill 和 SHA256SUMS.txt，清楚说明外部依赖、签名情况和已知局限。GitHub 自动生成的 Source code 不含可执行程序。

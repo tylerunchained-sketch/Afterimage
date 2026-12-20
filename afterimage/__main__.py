@@ -218,13 +218,16 @@ def doctor(home, cfg=None):
     result = {"version": __version__, "home": str(home), "ffmpeg": bool(shutil.which("ffmpeg")),
               "ffprobe": bool(shutil.which("ffprobe")), "models": {}}
     cfg = models.settings(home) if cfg is None else models.validate(cfg)
+    result["deferred"] = models.deferred(cfg)
     for kind in ("visual", "audio", "asr"):
+        if kind in result["deferred"]:
+            continue
         spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
         if spec:
             models.validate({kind: spec}, files=True)
             result["models"][kind] = {"model": spec["model"], "managed": "command" in spec}
     result["ready"] = bool(result["ffmpeg"] and result["ffprobe"] and
-                           {"visual", "audio"} <= result["models"].keys())
+                           {"visual", "audio"} <= result["models"].keys() | set(result["deferred"]))
     return result
 
 

@@ -51,13 +51,14 @@ class Welcome(QDialog):
             self.jump.setText("去任务队列")
         elif step == 1:
             self.title.setText("先试一小段，再处理整集")
-            self.intro.setText("分析新片需要能看图、听声音的本地模型。可让你信任的本地 Agent 阅读随附的 docs/models.md，帮你准备接入。软件不会自动下载权重。")
-            self.action.setText("模型设置  /  添加或替换")
-            self.detail.setText("分别接入画面和声音，检查设置并保存。用「小样本试跑」确认两路都能读懂素材，再回任务队列点「开始处理」。")
+            self.intro.setText("画面、声音和台词听写可以分别选本地模型或云端 API。只有一种服务时，可以暂缓其他项目，以后再补做。文本字幕直接在本机读取。")
+            self.action.setText("模型设置  /  配置")
+            self.detail.setText("选择服务、核对模型，按需填写 API Key。放入草稿并保存后，用「小样本试跑」核对效果，再回任务队列点「开始处理」。云端会收到相应图片或原声。")
             try:
                 cfg = models.settings(self.window.home)
-                missing = [title for key, title in (("visual", "画面"), ("audio", "声音")) if key not in cfg]
-                status = "还需配置" + "、".join(missing) + "。" if missing else "已填写两路设置，连接能力待试跑。"
+                missing = [title for key, title in (("visual", "画面"), ("audio", "声音"))
+                           if key not in cfg and key not in models.deferred(cfg)]
+                status = "还需配置或暂缓" + "、".join(missing) + "。" if missing else "已选择分析方式。"
             except (OSError, ValueError, models.ModelError):
                 status = "模型设置无法读取，请在模型设置页检查。"
             self.note.setText(status + "查已有资料可跳过这一步。")

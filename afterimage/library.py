@@ -27,7 +27,7 @@ _PAREN_CODE = re.compile(r"[（(]" + PERSON_CODE.pattern + r"[)）]")
 BAD_CLOCK = "模型标注时间越界，请以原片时间为准"
 LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
-          "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
+          "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕", "deferred": "暂缓",
           "paused": "已暂停", "stopped": "已停止", "idle": "空闲", "noted": "已留疑",
           "general": "通用", "animation": "动画", "live": "真人",
           "storyboard": "动画 · 分镜", "live_storyboard": "真人 · 分镜"}
@@ -417,24 +417,26 @@ def schedule_review(db, mid, layer, lo, hi, reason="manual", *, parent=None):
             VALUES(?,?,?,?,?,?,?,'pending',?)""", (next_id(db, "jobs"), mid, layer, parent, lo, hi, reason, lo)).lastrowid
 
 
-def next_task(db):
+def next_task(db, deferred=()):
     # Priority episodes finish all layers first. Otherwise amortize model loads over a season.
     return db.execute("""SELECT m.*,j.id AS job,j.layer,j.parent,j.lo,j.hi,j.reason,j.revision,j.version
         FROM media m JOIN jobs j ON m.id=j.media
         WHERE m.pos IS NOT NULL AND j.state='pending'
+          AND (CASE WHEN j.layer='subtitles' AND m.subs='["@asr"]' THEN 'asr' ELSE j.layer END)
+              NOT IN (SELECT value FROM json_each(?))
           AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.media=m.id AND b.state='blocked')
           AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.media=m.id AND p.version=j.parent))
         ORDER BY m.urgent DESC, CASE WHEN m.urgent THEN m.pos ELSE 0 END,
             CASE WHEN j.layer='subtitles' AND m.subs='["@asr"]' THEN 3
                  WHEN j.layer='subtitles' THEN 0 WHEN j.layer='visual' THEN 1 ELSE 2 END,
-            m.pos,j.id LIMIT 1""").fetchone()
+            m.pos,j.id LIMIT 1""", (pack(deferred),)).fetchone()
 
 
-def claim(db):
+def claim(db, deferred=()):
     with transaction(db):
         if get(db, "intent") != "run":
             return None
-        row = next_task(db)
+        row = next_task(db, deferred)
         if not row:
             put(db, "intent", "idle")
             return None

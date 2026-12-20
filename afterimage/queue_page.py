@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QMenu, QProgressB
 from . import importer, library as lib, media, progress, worker
 from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
 
-COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236",
+COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "deferred": "#846126",
           "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3", "noted": "#8a95a3"}
 
 
@@ -197,6 +197,8 @@ class QueuePage(QWidget):
             activity = f"开始后先处理可用的 {len(ready)} 项。" if ready else "尚未开始，需先决定如何处理字幕。"
         elif status["failures"]:
             activity = "部分任务未完成，查看失败摘要后可以从断点重试。"
+        elif any(j["state"] == "deferred" for row in queued for j in row["jobs"]):
+            activity = "有项目暂缓。到模型设置恢复对应项目，再开始处理即可补做。"
         elif total and done == total:
             activity = "队列已完成，可在影视资料中查阅。"
         elif total:
@@ -222,7 +224,7 @@ class QueuePage(QWidget):
             cell(view, i, 2, lib.LABELS[row["mode"]])
             for col, layer in enumerate(lib.LAYERS, 3):
                 jobs = [j for j in row["jobs"] if j["layer"] == layer and not j.get("skip")]
-                job = next((j for state in ("running", "failed", "pending") for j in jobs if j["state"] == state),
+                job = next((j for state in ("running", "failed", "pending", "deferred") for j in jobs if j["state"] == state),
                            jobs[0])
                 state = job["state"]
                 text = "等字幕" if row["id"] in blocked and state == "pending" else lib.LABELS[state]

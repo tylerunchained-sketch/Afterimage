@@ -21,6 +21,8 @@ def kind_for(item):
 
 
 def resolve(cfg, kind):
+    if kind in models.deferred(cfg):
+        raise ValueError("此项已暂缓，请先在模型设置中恢复。")
     spec = cfg.get(kind) or (cfg.get("audio") if kind == "asr" else None)
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
@@ -219,6 +221,8 @@ def process(db, home, item, engine, check):
         _subtitles(db, item, check)
         return
     cfg = models.settings(home)
+    if kind in models.deferred(cfg):
+        raise lib.Interrupted
     # A track containing only true zero samples can be classified without any model.
     spec = resolve(cfg, kind) if kind == "visual" else cfg.get(kind) or cfg.get("audio")
     params = sampling.profile(item["mode"], kind, review)

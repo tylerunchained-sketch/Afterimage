@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import library as lib, progress, recheck
+from . import library as lib, models, progress, recheck
 from .media import HIDDEN
 from .runtime import Busy, busy, exclusive
 
@@ -66,18 +66,24 @@ def _check(db, item):
         next_check = now + .18
         if lib.get(db, "intent") != "run" or not lib.active(db, item):
             raise lib.Interrupted
-        if db.execute("SELECT 1 FROM media WHERE id=? AND urgent=0", (item["id"],)).fetchone():
-            first = db.execute("""SELECT 1 FROM media m JOIN jobs j ON m.id=j.media
-                WHERE m.urgent=1 AND m.pos IS NOT NULL AND j.state='pending'
-                AND NOT EXISTS(SELECT 1 FROM jobs b WHERE b.media=m.id AND b.state='blocked')
-                AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent))""").fetchone()
-            if first:
+        if (db.execute("SELECT 1 FROM media WHERE urgent=1 AND pos IS NOT NULL LIMIT 1").fetchone()
+                and db.execute("SELECT 1 FROM media WHERE id=? AND urgent=0", (item["id"],)).fetchone()):
+            first = lib.next_task(db, _deferred(lib.home_of(db)))
+            if first and first["urgent"]:
                 raise lib.Interrupted
     return check
 
 
+def _deferred(home):
+    try:
+        return models.deferred(models.settings(home))
+    except (ValueError, OSError):
+        # Model jobs still validate before sending. Keep plain subtitle import available.
+        return []
+
+
 def _work(db, home):
-    from . import models, pipeline
+    from . import pipeline
     engine = models.Engine()
     with lib.transaction(db):
         db.execute("UPDATE jobs SET state='pending' WHERE state='running'")
@@ -87,7 +93,7 @@ def _work(db, home):
             if lib.get(db, "intent") == "pause":
                 time.sleep(.35)
                 continue
-            item = lib.claim(db)
+            item = lib.claim(db, _deferred(home))
             if not item:
                 break
             try:
@@ -139,6 +145,7 @@ def run(home):
 def status(db, *, archived=False):
     intent = lib.get(db, "intent", "idle")
     active = busy(lib.home_of(db))
+    deferred = _deferred(lib.home_of(db))
     rows = {m["id"]: {k: m[k] for k in ("id", "title", "ep", "mode", "duration", "pos", "urgent", "track")}
             | {"jobs": [], "asr": json.loads(m["subs"]) == lib.ASR,
                "visual_type": json.loads(m["info"]).get("visual_type", "general")} for m in db.execute(
@@ -153,6 +160,8 @@ def status(db, *, archived=False):
         state = job["state"]
         layer = job["layer"]
         kind = "asr" if row["asr"] and layer == "subtitles" else layer
+        if kind in deferred and (state == "pending" or state == "running" and not active):
+            state = "deferred"
         lo = job["lo"] or 0.
         hi = job["hi"] or row["duration"]
         span = hi - lo
@@ -185,6 +194,6 @@ def status(db, *, archived=False):
              and any(j["state"] in ("pending", "running") for j in row["jobs"])]
     return {"worker": active, "intent": intent, "ready": ready, "interrupted": not active and any(
         j["state"] == "running" for row in rows.values() for j in row["jobs"]),
-        **totals,
+        **totals, "deferred": deferred,
         "last_error": lib.get(db, "last_error"), "failures": failures, "blocked": blocked,
         "items": list(rows.values())}

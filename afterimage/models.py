@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import api_keys, providers
 from . import library as lib
 from .runtime import Child, Meter
 
@@ -98,12 +99,14 @@ def _weights(path):
 
 
 def validate(cfg, *, files=False):
-    if not isinstance(cfg, dict) or not set(cfg) <= {"visual", "audio", "asr", "auto_review"}:
-        raise ValueError("设置只接受 visual、audio、asr 和 auto_review")
+    if not isinstance(cfg, dict) or not set(cfg) <= {"visual", "audio", "asr", "auto_review", "defer"}:
+        raise ValueError("设置只接受 visual、audio、asr、defer 和 auto_review")
+    if not isinstance(cfg.get("defer", []), list) or any(k not in providers.ROLES for k in cfg.get("defer", [])):
+        raise ValueError("defer 只能列出要暂缓的 visual、audio、asr")
     if not isinstance(cfg.get("auto_review", True), bool):
         raise ValueError("auto_review 需要 true 或 false")
     for kind, spec in cfg.items():
-        if kind == "auto_review":
+        if kind in ("auto_review", "defer"):
             continue
         if not isinstance(spec, dict) or not isinstance(spec.get("model"), str) or not spec["model"].strip():
             raise ValueError(f"{kind} 需要 model 名称")
@@ -113,6 +116,15 @@ def validate(cfg, *, files=False):
             raise ValueError("structured 需要 true 或 false")
         if "key_env" in spec and not isinstance(spec["key_env"], str):
             raise ValueError("key_env 需填写环境变量名称")
+        api = spec.get("api", "chat")
+        if not isinstance(api, str) or api not in providers.APIS or kind not in providers.APIS[api][1]:
+            raise ValueError("接口与分析项目不匹配，语音转写接口只能用于听写。")
+        if "api_key" in spec or "key_dpapi" in spec and ("key_env" in spec or "command" in spec):
+            raise ValueError("请通过界面填写密钥或使用 key_env，不能同时指定多种密钥。")
+        if api != "chat" and ("command" in spec or spec.get("structured")):
+            raise ValueError("该接口不支持自管启动或 Chat 结构化输出")
+        if api in ("deepseek_asr", "transcriptions") and spec.get("options"):
+            raise ValueError("专用听写接口不使用聊天参数")
         if "command" in spec:
             cmd = spec["command"]
             if (not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd)
@@ -133,17 +145,24 @@ def validate(cfg, *, files=False):
                 raise ValueError("请填写服务地址")
             url = urlsplit(spec["base_url"])
             if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0
-                    or url.username or url.password or url.query or url.fragment):
+                    or url.username or url.password or url.query or url.fragment
+                    or any(c in spec["base_url"] for c in "\r\n\t<>?#")):
                 raise ValueError("服务地址应为 HTTP(S) API 根地址，不能含密钥")
             if url.hostname not in ("localhost", "127.0.0.1", "::1") and spec.get("allow_remote") is not True:
                 raise ValueError("发送影视片段到本机外需用户明确同意并设置 allow_remote")
+            if "key_dpapi" in spec:
+                if url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+                    raise ValueError("直接填写密钥时，外部服务请使用 HTTPS")
+                if files and kind not in cfg.get("defer", []):
+                    api_keys.read(spec)
         for name in ("timeout", "startup", "max_tokens"):
             if name in spec and (type(spec[name]) is not int or spec[name] <= 0):
                 raise ValueError(f"{name} 需要正整数")
         options = spec.get("options", {})
-        if not isinstance(options, dict) or set(options) & {"messages", "model", "stream", "tools", "prompt"}:
+        if not isinstance(options, dict) or set(options) & {"messages", "model", "stream", "tools", "prompt",
+                                                          "input", "previous_response_id", "conversation"}:
             raise ValueError("options 只用于模型采样参数")
-        if spec.get("key_env") and files and not os.environ.get(spec["key_env"]):
+        if spec.get("key_env") and files and kind not in cfg.get("defer", []) and not os.environ.get(spec["key_env"]):
             raise ValueError("服务要求的环境变量未设置")
     return cfg
 
@@ -151,6 +170,13 @@ def validate(cfg, *, files=False):
 def settings(home):
     path = Path(home) / "models.json"
     return validate(json.loads(path.read_text("utf-8-sig"))) if path.exists() else {}
+
+
+def deferred(cfg):
+    roles = set(cfg.get("defer", []))
+    if "audio" in roles and not cfg.get("asr"):
+        roles.add("asr")
+    return sorted(roles)
 
 
 def save(home, cfg):
@@ -169,7 +195,7 @@ def identify(spec):
             file = Path(spec.get("cwd", ""), arg)
             if file.is_file():
                 files.append(lib.signature(file))
-    return {"model": spec["model"], "config": lib.key(spec, files)}
+    return {"model": spec["model"], "config": lib.key({k: v for k, v in spec.items() if k != "key_dpapi"}, files)}
 
 
 def build_request(spec, kind, start, end, media, review=False, *, visual_type="general"):
@@ -220,13 +246,23 @@ def _request(url, timeout, data=None, key_env=None):
     conn = client(parts.hostname, parts.port, timeout=timeout)
     headers = {"Content-Type": "application/json"}
     if key_env:
-        headers["Authorization"] = "Bearer " + os.environ[key_env]
+        key = api_keys.read(key_env) if isinstance(key_env, dict) else os.environ[key_env]
+        if not key.isascii() or not key.isprintable():
+            raise ValueError("API 密钥格式无效")
+        headers["Authorization"] = "Bearer " + key
+    if isinstance(data, providers.Upload):
+        headers["Content-Type"] = data.content_type
+        body = data.body
+    else:
+        body = lib.pack(data).encode("utf8") if data is not None else None
     try:
-        conn.request("POST" if data is not None else "GET", parts.path or "/",
-                     lib.pack(data).encode("utf8") if data is not None else None, headers)
+        conn.request("POST" if data is not None else "GET", parts.path or "/", body, headers)
         response = conn.getresponse()
         if not 200 <= response.status < 300:
-            raise ModelError(f"模型接口返回 HTTP {response.status}，请检查服务、模型能力和上下文长度")
+            reason = {400: "请核对接口格式、模型输入能力和请求参数", 401: "请检查 API Key",
+                      403: "请检查账号、区域和模型权限", 404: "请核对 API 根地址和模型 ID",
+                      413: "请求体超过服务限制", 429: "服务限流或可用额度不足"}.get(response.status, "请检查模型服务")
+            raise ModelError(f"模型接口返回 HTTP {response.status}，{reason}")
         return response.read()
     finally:
         conn.close()
@@ -246,11 +282,12 @@ class Engine:
             child.close()
         self.spec = self.url = None
 
-    def select(self, spec, check):
+    def select(self, spec, check, kind="visual"):
         if spec == self.spec and (not self.child or self.child.proc.poll() is None):
+            validate({kind: spec})
             return
+        validate({kind: spec}, files=True)
         self.close()
-        validate({"visual": spec}, files=True)
         started = time.monotonic()
         if "command" in spec:
             with socket.socket() as sock:
@@ -283,24 +320,25 @@ class Engine:
 
     def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general"):
         payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type)
-        self.select(spec, check)
+        self.select(spec, check, kind)
+        payload = providers.adapt(spec, payload, media)
         check()
         t = time.monotonic()
         try:
-            buf = _request(self.url.rstrip("/") + "/chat/completions", spec.get("timeout", 120),
-                           payload, spec.get("key_env"))
+            route = providers.PATHS[spec.get("api", "chat")]
+            buf = _request(self.url.rstrip("/") + route, spec.get("timeout", 120),
+                           payload, spec if "key_dpapi" in spec else spec.get("key_env"))
             data = json.loads(buf)
-            choice = data["choices"][0]
-            text = choice["message"]["content"]
+            text, finish = providers.output(spec, data)
             raw = text
-            if spec.get("structured") and kind != "visual" and choice.get("finish_reason") != "length":
+            if spec.get("structured") and kind != "visual" and finish != "length":
                 text = json.loads(raw)["声音" if kind == "audio" else "听写"]
             if not isinstance(text, str) or not text.strip(" .…\n\r\t"):
                 raise ModelError("模型没有给出可用记录，请核对模型能力和输出长度")
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError, UnicodeError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("模型返回格式异常，未记作观察") from exc
         finally:
             self.meter.tick(self.child)
-        return {"raw": text, **({"response": raw} if raw != text else {}), "finish": choice.get("finish_reason"),
+        return {"raw": text, **({"response": raw} if raw != text else {}), "finish": finish,
                 "elapsed": round(time.monotonic() - t, 4),
                 "usage": data.get("usage", {})}

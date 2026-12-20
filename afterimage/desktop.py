@@ -224,7 +224,7 @@ class Window(QMainWindow):
                   "讨论作品之前，以本次对话明确给出的观看进度为准，未提供时先问我。")
         body = QPlainTextEdit(prompt)
         body.setReadOnly(True)
-        caption = label("把下面这段话发给你的本地 Agent，再告诉它想做什么。查阅已有资料时可以关闭面板和模型。", "muted", True)
+        caption = label("以下路径已按本机安装位置和当前资料库自动生成。把指引交给可信的本地 Agent。查已有资料时可关闭面板和模型。", "muted", True)
 
         def copy():
             QApplication.clipboard().setText(prompt)
