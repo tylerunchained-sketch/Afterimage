@@ -4,7 +4,7 @@ import re
 from .library import local_people
 
 _HEADER = re.compile(r"^[#*「【\s-]*(画面文字|画面|标签|需复核|推测|猜测)[」】* \t]*(?:[：:][ \t*]*|$|(?<=[」】]))")
-_SHOT = re.compile(r"^(?:[-* ]*镜头[一二三四五六七八九十\d]|图\d+|[\[【]?\d+(?:[.:]\d+)*(?:秒|s| *[-–—]))")
+_SHOT = re.compile(r"^(?:[-* ]*镜头[一二三四五六七八九十\d]|[-* \[【]*图\d+|[\[【]?\d+(?:[.:]\d+)*(?:秒|s| *[-–—]))")
 _GUESS = re.compile(r"可能是|疑似|似乎是|好像是|看起来像|推测|猜测|应该是|或许是|无法确认是否|不确定是否")
 UNCERTAIN = "有推测，仅保留在模型原文中"
 
@@ -23,7 +23,7 @@ def visual_text(raw):
             mode, line = heading[1], line[heading.end():].strip()
             if mode != "标签":
                 sections.append((mode, []))
-        elif mode == "标签" and _SHOT.match(line):
+        elif mode in ("标签", "画面文字") and _SHOT.match(line):
             mode = "画面"
             sections.append((mode, []))
         if not line or mode in ("标签", "需复核"):

@@ -7,6 +7,20 @@ from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_discard_short_and_grouped_person_codes_without_linking_shots(self):
+        raw = ("左侧男子（男A）戴帽。女子B转向男A。\n"
+               "两名白衣人（人物C、D）站在桌边。人物A、C、D向左。\n"
+               "画面文字：人物A、C  TV  女B\n"
+               "[图4] 切换到女B的背影。画面上有字母E。")
+        text, _ = visual_text(raw)
+        self.assertEqual(text, "左侧男子戴帽。女子转向男子。\n"
+                               "两名白衣人站在桌边。几人向左。\n"
+                               "画面文字：人物A、C  TV  女B\n"
+                               "[图4] 切换到女子的背影。画面上有字母E。")
+        self.assertEqual(lib.local_people("两个人物（人物C和D）与角色Ｂ。"), "两个人物与本镜头人物。")
+        self.assertEqual(lib.local_people("男女2人、女演员、人物ABC"), "男女2人、女演员、人物ABC")
+        self.assertEqual(lib.local_people("女子A与2名男子相遇，男生2人。"), "女子与2名男子相遇，男生2人。")
+
     def test_full_hd_review_keeps_every_sample_and_gapless_time(self):
         params = sampling.profile("standard", "visual", review=True)
         samples = [sampling.Sample(i / 2, SimpleNamespace(width=1920, height=1080), 0.) for i in range(7)]

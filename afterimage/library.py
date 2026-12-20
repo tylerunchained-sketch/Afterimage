@@ -18,7 +18,11 @@ STORY_TYPES = ("storyboard", "live_storyboard")
 VISUAL_TYPES = ("general", "animation", "live", *STORY_TYPES)
 ASR = ["@asr"]
 SKIP = ["@missing"]
-PERSON_CODE = re.compile(r"(?:人物|角色|男生|女生|男子|女子|人)[ #_\-]*(?:\d+|[A-ZＡ-Ｚ])(?![a-zA-Z0-9])")
+_CODE = r"(?:\d+(?![\d人名个位岁秒分米])|[A-ZＡ-Ｚ])(?![a-zA-Z0-9Ａ-Ｚ])"
+PERSON_CODE = re.compile(
+    r"(?P<noun>人物|角色|[男女][生子性孩人]|人影|人|[男女](?=[A-ZＡ-Ｚ]))[ #_\-]*" + _CODE
+    + r"(?P<others>(?:[、和与及] *(?:人物|角色)?" + _CODE + r")*)")
+_PAREN_CODE = re.compile(r"[（(]" + PERSON_CODE.pattern + r"[)）]")
 BAD_CLOCK = "模型标注时间越界，请以原片时间为准"
 LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
@@ -34,8 +38,16 @@ def pack(obj):
 
 def local_people(text):
     """Keep invented person codes out of indexes while retaining the original model record."""
-    text = re.sub(r"[（(]" + PERSON_CODE.pattern + r"[)）]", "", text)
-    return PERSON_CODE.sub("本镜头人物", text)
+    def describe(match):
+        # Use only the noun already attached to this mention. Never resolve aliases across shots.
+        if match["others"]:
+            return "几人"
+        noun = match["noun"]
+        if noun in ("男", "女"):
+            return noun + "子"
+        return "本镜头人物" if noun in ("人物", "角色", "人") else noun
+
+    return PERSON_CODE.sub(describe, _PAREN_CODE.sub("", text))
 
 
 def outside_clip(text, span):
