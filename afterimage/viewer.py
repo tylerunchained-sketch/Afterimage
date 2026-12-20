@@ -123,8 +123,10 @@ class LibraryPage(QWidget):
                           box(self.note, self.retry, self.cast, self.checks, gap=4), margin=14, gap=6)
         self.finder = button("找镜头", self.find_shots)
         self.finder.setToolTip("用一句话描述构图、视角或动作。在所选集数和时间内查找画面。")
+        overview = button("概览", lambda: self.search(True))
+        overview.setToolTip("沿时间抽选记录。较长的画面描述尽量摘录首尾，点一条查看完整观察。")
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
-                      button("查找", self.search), self.finder, button("概览", lambda: self.search(True)), gap=7)
+                      button("查找", self.search), self.finder, overview, gap=7)
         left = panel(self.results, self.decisions, self.timeline, box(self.back, self.page, self.forward, gap=3),
                      margin=10, gap=2)
         right = panel(box(self.heading, self.original, self.context, self.revisions, gap=2),
@@ -462,7 +464,8 @@ class LibraryPage(QWidget):
                 if not navigating:
                     options = dict(**self.time_filters(), layer=self.layer.currentData(),
                                    search=self.filter.text().strip(), overview=self.overview, version=self.version)
-                data = reader.query(self.db, self.scope, **options, limit=PAGE_SIZE, offset=offset, page_index=True)
+                data = reader.query(self.db, self.scope, **options, ends=options["overview"],
+                                    limit=PAGE_SIZE, offset=offset, page_index=True)
                 self.options = options
         except Exception as exc:
             self.timeline.display(self.timeline.pages, self.offset // PAGE_SIZE)

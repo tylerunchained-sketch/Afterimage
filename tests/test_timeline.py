@@ -47,6 +47,21 @@ class TimelineTests(SyntheticLibrary):
         self.app.processEvents()
         return p
 
+    def test_overview_quotes_both_ends_but_selection_shows_full_scoped_note(self):
+        _, version = self.episode(1, 2)
+        raw = "图1：桌上有书。" + "书页有横线。" * 24 + "\n图2：近处是一双手。\n图3：纸页合上。"
+        self.db.execute("UPDATE notes SET body=? WHERE version=? AND n=0", (lib.pack({"raw": raw}), version))
+        p = self.open_page("1@5")
+        self.assertNotIn("纸页合上", p.entries[0]["text"])
+        next(b for b in p.findChildren(QPushButton) if b.text() == "概览").click()
+        row, = p.entries
+        self.assertIn("纸页合上", row["text"])
+        self.assertIn("〔中略〕", p.results.item(0, 3).toolTip())
+        self.assertEqual(p.raw.toPlainText(), raw)
+        self.assertFalse(reader.query(self.db, reader.Scope("甲", 1, 2), ends=True)["items"])
+        p.search()
+        self.assertNotIn("纸页合上", p.entries[0]["text"])
+
     def test_page_bounds_overlap_and_filtered_scope(self):
         mid, version = self.episode(1, 42)
         self.episode(2, 80)

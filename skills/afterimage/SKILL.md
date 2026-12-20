@@ -21,6 +21,7 @@ description: 操作 Afterimage 本地影视资料库和预处理队列。讨论�
 $film = @('--title','海岸','--through','3@12:30')
 .\Afterimage.cmd coverage @film
 .\Afterimage.cmd query @film --overview --limit 16
+.\Afterimage.cmd query @film --layer visual --overview --ends --limit 12
 .\Afterimage.cmd query @film --episodes 1 2 3 --search '雨伞'
 .\Afterimage.cmd query @film --episodes 2 --from 08:00 --to 09:00 --layer subtitles
 .\Afterimage.cmd shots '近处的手比脸大，像要冲出画面' @film --episodes 1 2 --limit 5
@@ -43,6 +44,7 @@ $film = @('--title','海岸','--through','3@12:30')
 
 - 没有关键词时从时间线按集浏览。概览是分布在时间线上的样本，不能据此断言某事没发生。按画面、声音分别取样，顺着物件、重复构图、停顿、画面文字、对白等再查原文和前后。用 `--offset` 接续 `next_offset`，可调整 `--limit`。
 - 默认画面和声音摘要约 120 字，可能缺失后半段反应。分析连续动作、前后呼应或对白时，给 `query` 或 `context` 加 `--notes`，先读完整观察，省去重复原文、配置与图片清单。需要原始回答、全部关键帧或版本信息再用 `get` 或 `--detail`。
+- 想用相同篇幅扫一批画面时，给 `query` 或 `context` 加 `--ends`，尽量摘录开头和末段。遇到“〔中略〕”不能把两侧当成连续动作或同一人。“同前”可能指被省略的图。它和 `--notes` 二选一，声音与字幕保持原有格式。
 - `gap=true` 表示该轨在这段时间没有可用样本。不能当成静音、静止画面或台词，也不要拿上一张图填补。另一条轨道可能仍有内容。
 - 动作先后、局部遮挡和画面原字会改变结论时，用 `compare` 对照当前画面记录中每组首、中、末帧。加 `--at` 只取该原片时刻附近的同组帧。它返回图片路径，实际打开后才算看过。切镜位置是估计值，必要时用 `get` 取其余帧。分清画面确实发生变化和剪辑、构图改变带来的差异。不要把“这一帧闭眼”扩写成“始终闭眼”。
 - `--notes` 里的 `cuts` 是估计切换点，`changes` 是同组相邻图片的局部明暗明显变化时刻，都是原片秒数。可选其中一个时间传给 `compare --at` 看前后。它们只帮忙定位，不能证明动作或因果。尤其当模型写“全程不变”却有局部变化时，应检查图片再下结论。

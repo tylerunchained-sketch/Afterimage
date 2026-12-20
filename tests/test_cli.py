@@ -38,6 +38,9 @@ class AgentTests(FilmCase):
         self.assertEqual(self.cli("works")[0]["title"], "海岸")
         scope = ("--title", "海岸", "--through", "2")
         item = self.cli("query", *scope, "--search", "闪光")["items"][0]
+        overview = self.cli("query", *scope, "--layer", "visual", "--ends", "--overview")
+        self.assertEqual(overview["items"][0]["text"], item["text"])
+        self.assertIn("闪光", str(self.cli("context", item["ref"], *scope, "--ends")))
         details = self.cli("get", item["ref"], *scope)["items"][0]
         self.assertIn("白色", details["evidence"]["raw"])
         self.assertEqual(details["origin"]["visual_type"], "storyboard")

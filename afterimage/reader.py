@@ -11,7 +11,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from . import annotations, library as lib
-from .observations import UNCERTAIN, brief, visual_text
+from .observations import UNCERTAIN, bookends, brief, visual_text
 
 UNAVAILABLE = "指定范围内没有可用记录"
 AUDIO_QUOTE = "疑似引语，台词请核对字幕或原声"
@@ -107,7 +107,7 @@ def _ref(value):
     return version, int(n)
 
 
-def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
+def _present(db, row, detail, low=0., high=math.inf, *, notes=False, ends=False):
     result = {"ref": f'{row["version"]}/{row["n"]}', "id": row["media"], "episode": row["ep"],
               "layer": row["layer"], "start": row["start"], "end": row["end"], "text": row["brief"]}
     if row["parent"]:
@@ -123,7 +123,7 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
             visible, guessed = visual_text(row["unfiltered"] or row["brief"])
             if guessed and UNCERTAIN not in flags:
                 flags.append(UNCERTAIN)
-        result["text"] = visible if notes else brief(visible)
+        result["text"] = visible if notes else (bookends if ends else brief)(visible)
         if notes:
             for field in ("cuts", "changes"):
                 if row[field] and row[field] != "[]":
@@ -208,7 +208,7 @@ def page_ranges(rows, limit):
 
 def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, search=None,
           version=None, ref=None, detail=False, limit=24, offset=0, overview=False, reviews=None,
-          strict=False, notes=False, page_index=False, stream=False, focus=None):
+          strict=False, notes=False, ends=False, page_index=False, stream=False, focus=None):
     """Apply progress before search or pagination. A streaming reader gets all matches in one pass."""
     if limit <= 0 or offset < 0 or start < 0 or end is not None and not start < end:
         raise ValueError("检查时间范围、起始位置和每页数量")
@@ -290,7 +290,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     rows = db.execute(statement, [scope.episode, scope.at, scope.at, *params, -1 if stream else limit+1, offset])
 
     def present(row):
-        item = _present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
+        item = _present(db, row, detail, start, end if end is not None else math.inf, notes=notes, ends=ends)
         item.update(marks.get(item["ref"], {}))
         return item
 

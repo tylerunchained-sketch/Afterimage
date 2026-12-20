@@ -2,11 +2,27 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from afterimage import cinema, library as lib, pipeline, reader, recheck, sampling
-from afterimage.observations import UNCERTAIN, visual_text
+from afterimage.observations import UNCERTAIN, bookends, brief, visual_text
 from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_extract_only_visible_bookends_and_keep_the_last_subject(self):
+        first = "图1：车窗后面有人。" + "远处有一排灯。" * 20
+        changed = "图3：镜头切换，看见路边的房子。" + "窗户带绿色窗帘。" * 14
+        raw = f"{first}\n图2：同前。\n{changed}\n图4：同前。\n图5：同前构图。\n图6：同前。"
+        preview = bookends(raw)
+        self.assertLessEqual(len(preview), 120)
+        for clue in ("图1：车窗", "图3：镜头切换，看见路边的房子", "图6：同前。"):
+            self.assertIn(clue, preview)
+        for excerpt in preview.split("…〔中略〕"):
+            self.assertIn(excerpt, " ".join(raw.split()))
+        self.assertNotIn("房子", brief(raw))
+        self.assertEqual(bookends("短句。\n末句。"), "短句。 末句。")
+        self.assertEqual(bookends("甲"*180), brief("甲"*180))
+        text = "右侧是几个树影。" * 16 + "没有看到任何人从右边走进远处的房子。"
+        self.assertTrue(bookends(text).endswith("没有看到任何人从右边走进远处的房子。"))
+
     def test_listening_quotes_warn_on_read_only_and_never_turn_into_captions(self):
         self.add(self.film(), subs=lib.ASR)
         lib.put(self.db, "intent", "run")

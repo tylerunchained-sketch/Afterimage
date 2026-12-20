@@ -134,7 +134,9 @@ def parser():
         if name != "shots":
             p.add_argument("--layer", choices=lib.LAYERS)
             p.add_argument("--detail", action="store_true")
-            p.add_argument("--notes", action="store_true", help="读取完整观察和切换时间，省去原始响应和图片清单")
+            length = p.add_mutually_exclusive_group()
+            length.add_argument("--notes", action="store_true", help="读取完整观察和切换时间，省去原始响应和图片清单")
+            length.add_argument("--ends", action="store_true", help="在画面摘要中同时摘录开头和末段，标明中间省略处")
         p.add_argument("--reviews", choices=("first", "only", "all"), help="首次、复核，或包括已替代记录的全部结果")
         p.add_argument("--limit", type=int, default=8 if name == "shots" else 24)
         p.add_argument("--offset", type=int, default=0)
@@ -223,7 +225,7 @@ def read(db, a):
         if c == "shots":
             from .cinema import find
             return find(db, scope, a.words, **opts)
-        opts.update(layer=a.layer, detail=a.detail, notes=a.notes)
+        opts.update(layer=a.layer, detail=a.detail, notes=a.notes, ends=a.ends)
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)
         return reader.query(db, scope, overview=a.overview, **opts)
