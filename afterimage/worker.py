@@ -172,7 +172,7 @@ def status(db, *, archived=False):
         row["jobs"].append({"job": job["id"], "layer": layer, "kind": kind, "state": state,
                             "review": bool(job["parent"]), "range": [lo, hi], "count": job["done"],
                             "through": job["cursor"], "elapsed": round(job["elapsed"], 2),
-                            "progress": 1. if state in progress.FINISHED else round(through / span, 4),
+                            "progress": progress.fraction(through, span, state in progress.FINISHED),
                             "version": job["version"], "error": job["error"], **extra})
     totals = progress.summarize(rows.values(), blocked)
     ready = [row["id"] for row in rows.values() if row["pos"] is not None and row["id"] not in blocked

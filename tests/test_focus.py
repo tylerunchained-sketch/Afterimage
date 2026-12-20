@@ -10,6 +10,21 @@ from .test_storage import SyntheticLibrary, jpeg
 
 
 class FocusTests(SyntheticLibrary):
+    def test_failed_tail_does_not_round_to_complete(self):
+        mid = self.add()
+        self.db.execute("UPDATE media SET duration=3600 WHERE id=?", (mid,))
+        self.db.execute("UPDATE jobs SET state='done',cursor=3600 WHERE media=?", (mid,))
+        for kind in ("audio", "subtitles"):
+            self.db.execute("UPDATE jobs SET state='failed',cursor=3599.9 WHERE media=? AND layer=?", (mid, kind))
+            report = worker.status(self.db)
+            row, = report["items"]
+            failed, = [j for j in row["jobs"] if j["state"] == "failed"]
+            for section in (failed, row["stages"][kind], row, report):
+                self.assertLess(section["progress"], 1.)
+                self.assertGreater(section["progress"], .99)
+            self.db.execute("UPDATE jobs SET state='done',cursor=3600 WHERE media=?", (mid,))
+            self.assertEqual(worker.status(self.db)["progress"], 1.)
+
     def test_negation_new_shot_vs_list_of_doubts_and_duration(self):
         def plan(raw):
             result = recheck.plan({"raw": raw, "cuts": [12]}, "deep", 10, 14, [10, 13])

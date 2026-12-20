@@ -8,10 +8,18 @@ BUSY = ("pending", "running")
 FINISHED = ("done", "missing", "noted")
 
 
+def fraction(covered, total, complete):
+    """Reserve 100% for completed work, even when the missing tail rounds away."""
+    if not total:
+        return 0.
+    return 1. if complete else min(.9999, round(covered / total, 4))
+
+
 def summarize(rows, blocked):
     samples = defaultdict(lambda: [0., 0., 0])
     seconds, unmeasured, running = 0., set(), None
     total = done = 0.
+    complete = True
     pending_text = pending_models = False
     for row in rows:
         for job in row["jobs"]:
@@ -75,19 +83,21 @@ def summarize(rows, blocked):
                     unmeasured.add(part)
         row["stages"] = {k: stages[k] for k in ORDER if k in stages}
         for stage in row["stages"].values():
-            stage["progress"] = round(stage.pop("covered") / stage.pop("weight"), 4)
+            stage["progress"] = fraction(stage.pop("covered"), stage.pop("weight"), stage["done"] == stage["total"])
             stage["elapsed"] = round(stage["elapsed"], 2)
             if stage["eta"] is not None:
                 stage["eta"] = round(stage["eta"])
         if not row_total and "subtitles" in stages:
             row_total, row_done = 1., stages["subtitles"]["progress"]
-        row["progress"] = round(row_done / row_total, 4) if row_total else 0.
+        finished = all(j["state"] in FINISHED for j in row["jobs"])
+        row["progress"] = fraction(row_done, row_total, finished)
         if row["pos"] is not None:
+            complete &= finished
             total += row_total
             done += row_done
     if pending_text and not pending_models:
         unmeasured.add("subtitles")
-    return {"progress": round(done / total, 4) if total else 0., "pending_text": pending_text,
+    return {"progress": fraction(done, total, complete), "pending_text": pending_text,
             "eta": None if unmeasured or blocked else round(seconds),
             "estimated_seconds": round(seconds), "unmeasured": [k for k in ORDER if k in unmeasured],
             "current": {"id": running[0], "stage": running[1]} if running else None}
