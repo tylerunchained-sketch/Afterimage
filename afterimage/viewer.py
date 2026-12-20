@@ -57,7 +57,7 @@ class LibraryPage(QWidget):
         self.layer = combo([("全部来源", None), ("画面", "visual"), ("声音", "audio"), ("字幕", "subtitles")])
         self.filter = QLineEdit()
         self.filter.setClearButtonEnabled(True)
-        self.filter.setPlaceholderText("原文、动作或角色名")
+        self.filter.setPlaceholderText("关键词或画面描述")
         self.filter.returnPressed.connect(self.search)
         self.low = QLineEdit()
         self.high = QLineEdit()
@@ -104,6 +104,8 @@ class LibraryPage(QWidget):
         self.frametime = label("", "small")
         self.prev_image = button("‹", lambda: self.show_frame(self.index - 1))
         self.next_image = button("›", lambda: self.show_frame(self.index + 1))
+        self.board = button("分镜", self.show_board, "link")
+        self.board.setToolTip("并排看这一条的全部取样，以及前后紧邻的画面")
         self.begin = QLineEdit()
         self.end = QLineEdit()
         self.begin.setToolTip("原片起点或高清取帧时间")
@@ -119,13 +121,15 @@ class LibraryPage(QWidget):
         scope_bar = panel(box(label("作品"), self.work, label("本次看到"), self.through,
                               button("确认范围", self.confirm, "primary"), None, self.folder, self.remove, gap=8),
                           box(self.note, self.retry, self.cast, self.checks, gap=4), margin=14, gap=6)
+        self.finder = button("找镜头", self.find_shots)
+        self.finder.setToolTip("用一句话描述构图、视角或动作。在所选集数和时间内查找画面。")
         filters = box(self.episode, self.layer, self.low, self.high, self.filter,
-                      button("查找", self.search), button("概览", lambda: self.search(True)))
+                      button("查找", self.search), self.finder, button("概览", lambda: self.search(True)), gap=7)
         left = panel(self.results, self.decisions, self.timeline, box(self.back, self.page, self.forward, gap=3),
                      margin=10, gap=2)
         right = panel(box(self.heading, self.original, self.context, self.revisions, gap=2),
                       self.source, self.raw, self.preview,
-                      box(self.prev_image, None, self.frametime, None, self.next_image, self.mark, gap=3),
+                      box(self.prev_image, None, self.frametime, None, self.next_image, self.board, self.mark, gap=1),
                       box(self.begin, label("至"), self.end),
                       box(self.hd, self.audio, self.review, self.edit_note, gap=3), margin=12, gap=6)
         right.layout().setStretch(2, 3)
@@ -418,7 +422,27 @@ class LibraryPage(QWidget):
         self.overview, self.anchor, self.version = overview, None, None
         self.load(0)
 
-    def load(self, offset, *, navigating=False):
+    def time_filters(self):
+        mid = self.episode.currentData()
+        return dict(mid=None if mid == -1 else mid, episodes=self.selected_episodes if mid == -1 else (),
+                    start=lib.seconds(self.low.text() or 0), end=lib.seconds(self.high.text()) if self.high.text() else None)
+
+    def find_shots(self):
+        if not self.scope:
+            return self.load(0)
+        from .shot_finder import ShotFinder
+        try:
+            dlg = ShotFinder(self, self.time_filters())
+        except ValueError as exc:
+            return error(self, exc)
+        try:
+            if dlg.exec() and self.scope is dlg.scope and dlg.ref:
+                self.filter.setText(dlg.words.text().strip())
+                self.around(dlg.ref)
+        finally:
+            dlg.deleteLater()
+
+    def load(self, offset, *, navigating=False, focus=None):
         if not self.scope:
             self.through.setFocus()
             self.note.setText("请先填写并确认本次观看范围。")
@@ -432,14 +456,11 @@ class LibraryPage(QWidget):
                         "pages": pages, "offset": offset}
             elif self.anchor:
                 data = reader.context(self.db, self.scope, self.anchor, 6., limit=PAGE_SIZE, offset=offset,
-                                      page_index=True)
+                                      page_index=True, focus=focus)
             else:
                 options = self.options
                 if not navigating:
-                    mid = self.episode.currentData()
-                    options = dict(mid=None if mid == -1 else mid, episodes=self.selected_episodes if mid == -1 else (),
-                                   layer=self.layer.currentData(), start=lib.seconds(self.low.text() or 0),
-                                   end=lib.seconds(self.high.text()) if self.high.text() else None,
+                    options = dict(**self.time_filters(), layer=self.layer.currentData(),
                                    search=self.filter.text().strip(), overview=self.overview, version=self.version)
                 data = reader.query(self.db, self.scope, **options, limit=PAGE_SIZE, offset=offset, page_index=True)
                 self.options = options
@@ -479,8 +500,10 @@ class LibraryPage(QWidget):
             cell(view, n, 3, text, tip=text)
         view.blockSignals(False)
         if self.entries:
-            view.setCurrentCell(0, 0)
-            view.scrollToTop()
+            target = next((i for i, row in enumerate(self.entries) if row["ref"] == focus), 0)
+            view.setCurrentCell(target, 0)
+            if not target:
+                view.scrollToTop()
         else:
             self.choose(-1)
 
@@ -565,8 +588,9 @@ class LibraryPage(QWidget):
         self.preview.setText("暂无可见关键帧")
         self.preview.setToolTip("")
         self.frametime.clear()
-        self.preview.setToolTip("")
-        self.mark.setVisible(bool(self.frames and not self.frames[self.index].get("near")))
+        saved = bool(self.frames and not self.frames[self.index].get("near"))
+        self.mark.setVisible(saved)
+        self.board.setVisible(saved)
         if self.frames:
             frame = self.frames[self.index]
             pix = QPixmap(frame["path"])
@@ -581,6 +605,15 @@ class LibraryPage(QWidget):
                 self.preview.setPixmap(pix)
             title = "邻近帧" if frame.get("near") else f"{self.index+1} / {len(self.frames)}"
             self.frametime.setText(f'{title}    {lib.stamp(frame["at"])}')
+
+    def show_board(self):
+        from .board import build
+        try:
+            image = QPixmap()
+            image.loadFromData(build(self.db, self.scope, [self.selected["ref"]], neighbors=True)[0])
+            self.enlarge(image, "分镜对照  ·  灰色为前后记录，黄线为可能的切换，时间间隔不等")
+        except (OSError, ValueError) as exc:
+            error(self, exc)
 
     def enlarge(self, image=None, caption=None):
         if image is None:
@@ -648,12 +681,13 @@ class LibraryPage(QWidget):
                        lambda _: None, self.stop_audio)
         background(self, decode, play)
 
-    def around(self):
+    def around(self, ref=None):
         if self.checking:
             self.checking = False
             self.refresh_checks()
-        self.anchor = self.selected["ref"]
-        self.load(0)
+        self.anchor = ref or self.selected["ref"]
+        self.version = None
+        self.load(0, focus=self.anchor)
 
     def history(self):
         target = self.selected

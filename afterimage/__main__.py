@@ -11,7 +11,8 @@ import sys
 
 from . import __version__, annotations as user, attention, library as lib, media, models, reader, worker
 
-READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "frame", "listen", "checks", "cast")
+READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "shots", "board",
+        "frame", "listen", "checks", "cast")
 CONTROLS = ("start", "resume", "pause", "release", "stop", "quit")
 
 
@@ -52,7 +53,7 @@ def parser():
         p.add_argument("--title")
         p.add_argument("--ep", type=int, help="文件夹按此起始集数依次编号")
         p.add_argument("--mode", choices=lib.MODES)
-        p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, help="画面类型，通用、动画或真人")
+        p.add_argument("--type", dest="visual_type", choices=lib.VISUAL_TYPES, help="画面类型，通用、动画、真人或动画分镜")
         p.add_argument("--track", help="全局音轨索引")
         p.add_argument("--subs", nargs="+", help="字幕文件、#轨道、missing 或 asr")
     cmd("relink", "核对文件内容并重连原片", mid=True).add_argument("path")
@@ -87,6 +88,13 @@ def parser():
     p = cmd("compare", "按镜头取首、中、末关键帧，或只取指定时刻前后的图", scope=True)
     p.add_argument("ref")
     p.add_argument("--at", type=lib.seconds, help="原片时间")
+    p = cmd("board", "把一条或多条画面记录做成标有原片时间的分镜对照图", scope=True)
+    p.add_argument("refs", nargs="+", metavar="ref")
+    p.add_argument("--at", type=lib.seconds, help="单条记录，只看离此时间最近的图和前后各一张，可跨切换")
+    p.add_argument("--neighbors", action="store_true", help="包含同版本紧邻记录的边界帧")
+    output = p.add_mutually_exclusive_group(required=True)
+    output.add_argument("--out", type=Path, help="写入一个新的 JPEG 文件")
+    output.add_argument("--raw", action="store_true", help="向标准输出直接写入 JPEG 字节")
     p = cmd("checks", "可选的核对片段，不会暂停队列", scope=True)
     p.add_argument("--id", type=int, nargs="+")
     p = cmd("check", "记录用户看过、仍不清楚、补充或重新提醒", scope=True)
@@ -105,25 +113,30 @@ def parser():
     p = cmd("unmark", "撤回指定的角色标记，不改原图和观察", scope=True)
     p.add_argument("ref")
     p.add_argument("key", help="cast 返回的标记编号")
-    for name, help in (("query", "按时间浏览或搜索多集证据"), ("context", "读取指定记录周围的三路证据")):
+    for name, help in (("query", "按时间浏览或搜索多集证据"), ("context", "读取指定记录周围的三路证据"),
+                       ("shots", "用构图、视角、动作等线索找候选画面，按相关程度排序")):
         p = cmd(name, help, scope=True)
-        if name == "query":
+        if name == "shots":
+            p.add_argument("words", help="用一句话描述要找的画面")
+        if name != "context":
             p.add_argument("--episodes", type=int, nargs="+")
             p.add_argument("--id", type=int)
             p.add_argument("--from", dest="start", type=lib.seconds, default=0.)
             p.add_argument("--to", dest="end", type=lib.seconds)
             p.add_argument("--search", help="原文、描述或标签，不填即可自由浏览")
             p.add_argument("--version", help="读取指定历史版本")
-            p.add_argument("--overview", action="store_true", help="抽取沿时间分布的浏览入口")
             p.add_argument("--strict", action="store_true", help="只显示完全落在所选时间内的记录")
         else:
             p.add_argument("ref")
             p.add_argument("--radius", type=lib.seconds, default=5.)
-        p.add_argument("--layer", choices=lib.LAYERS)
+        if name == "query":
+            p.add_argument("--overview", action="store_true", help="抽取沿时间分布的浏览入口")
+        if name != "shots":
+            p.add_argument("--layer", choices=lib.LAYERS)
+            p.add_argument("--detail", action="store_true")
+            p.add_argument("--notes", action="store_true", help="读取完整观察和切换时间，省去原始响应和图片清单")
         p.add_argument("--reviews", choices=("first", "only", "all"), help="首次、复核，或包括已替代记录的全部结果")
-        p.add_argument("--detail", action="store_true")
-        p.add_argument("--notes", action="store_true", help="读取完整观察和切换时间，省去原始响应和图片清单")
-        p.add_argument("--limit", type=int, default=24)
+        p.add_argument("--limit", type=int, default=8 if name == "shots" else 24)
         p.add_argument("--offset", type=int, default=0)
     for name, help in (("frame", "返回关键帧路径，或原片高清画面"), ("listen", "按原片时间返回可听 WAV 数据"),
                        ("review", "加入独立复核，保留首次观察")):
@@ -202,18 +215,26 @@ def read(db, a):
         return user.mark(db, scope, a.ref, a.name, a.at, *a.point, visible_from=a.visible_from)
     if c == "unmark":
         return user.withdraw(db, scope, a.ref, a.key)
-    if c in ("query", "context"):
-        opts = dict(layer=a.layer, limit=a.limit, offset=a.offset, detail=a.detail, notes=a.notes,
-                    reviews={"first": False, "only": True}.get(a.reviews, a.reviews))
+    if c in ("query", "context", "shots"):
+        opts = dict(limit=a.limit, offset=a.offset, reviews={"first": False, "only": True}.get(a.reviews, a.reviews))
+        if c != "context":
+            opts.update(episodes=a.episodes, mid=a.id, start=a.start, end=a.end, version=a.version,
+                        search=a.search, strict=a.strict)
+        if c == "shots":
+            from .cinema import find
+            return find(db, scope, a.words, **opts)
+        opts.update(layer=a.layer, detail=a.detail, notes=a.notes)
         if c == "context":
             return reader.context(db, scope, a.ref, a.radius, **opts)
-        return reader.query(db, scope, episodes=a.episodes, mid=a.id, start=a.start, end=a.end,
-                            version=a.version, search=a.search, overview=a.overview, strict=a.strict, **opts)
+        return reader.query(db, scope, overview=a.overview, **opts)
     if c == "review":
         return {"job": reader.review(db, scope, a.id, a.layer, a.start, a.end)}
     if c == "listen":
         data = reader.listen(db, scope, a.id, a.start, a.end, version=a.version)
         result = {"type": "audio/wav", "start": a.start, "end": a.end}
+    elif c == "board":
+        from .board import build
+        data, result = build(db, scope, a.refs, at=a.at, neighbors=a.neighbors)
     else:
         at, data = reader.frame(db, scope, a.id, a.at, hd=a.hd, version=a.version)
         result = {"type": "image/jpeg", "at": at}
@@ -221,10 +242,10 @@ def read(db, a):
             if not a.raw and not a.out:
                 return {**result, "path": str(data)}
             data = data.read_bytes()
-        if a.out:
-            with a.out.open("xb") as f:
-                f.write(data)
-            return {**result, "path": str(a.out.resolve())}
+    if c in ("frame", "board") and a.out:
+        with a.out.open("xb") as f:
+            f.write(data)
+        return {**result, "path": str(a.out.resolve())}
     if a.raw:
         return data
     return {**result, "base64": base64.b64encode(data).decode("ascii")}

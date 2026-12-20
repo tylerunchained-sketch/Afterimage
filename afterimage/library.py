@@ -14,7 +14,7 @@ HOME = Path(os.environ.get("AFTERIMAGE_HOME") or
             Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Afterimage").resolve()
 LAYERS = ("subtitles", "visual", "audio")
 MODES = ("standard", "deep")
-VISUAL_TYPES = ("general", "animation", "live")
+VISUAL_TYPES = ("general", "animation", "live", "storyboard")
 ASR = ["@asr"]
 SKIP = ["@missing"]
 PERSON_CODE = re.compile(r"(?:人物|角色|男生|女生|男子|女子|人)[ #_\-]*(?:\d+|[A-ZＡ-Ｚ])(?![a-zA-Z0-9])")
@@ -23,7 +23,7 @@ LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
           "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕",
           "paused": "已暂停", "stopped": "已停止", "idle": "空闲", "noted": "已留疑",
-          "general": "通用", "animation": "动画", "live": "真人"}
+          "general": "通用", "animation": "动画", "live": "真人", "storyboard": "动画 · 分镜"}
 
 
 def pack(obj):

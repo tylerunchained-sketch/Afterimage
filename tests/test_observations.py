@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from afterimage import library as lib, pipeline, reader, sampling
+from afterimage import cinema, library as lib, pipeline, reader, sampling
 from afterimage.observations import UNCERTAIN, visual_text
 from .support import FilmCase
 
@@ -42,6 +42,8 @@ class ObservationTests(FilmCase):
         lib.record(self.db, second, 1, 2, 4, "远景", {"raw": "远景"})
         lib.finish(self.db, second, "done")
         self.assertFalse(reader.query(self.db, scope, search="旧地点")["items"])
+        self.assertFalse(cinema.find(self.db, scope, "旧地点")["items"])
+        self.assertTrue(cinema.find(self.db, scope, "远景")["items"][0]["review"])
         self.assertEqual(len(reader.query(self.db, scope, reviews="all")["items"]), 3)
         self.assertEqual(len(reader.query(self.db, scope, reviews=False)["items"]), 1)
         self.assertEqual(len(reader.context(self.db, scope, original)["items"]), 2)
@@ -49,6 +51,7 @@ class ObservationTests(FilmCase):
         self.assertTrue(old["superseded"])
         self.assertEqual(old["evidence"]["raw"], "旧地点")
         limited = reader.Scope("海岸", 1, 2.1)
+        self.assertFalse(cinema.find(self.db, limited, "远景")["items"])
         self.assertFalse(reader.query(self.db, limited, ref=original)["items"])
         self.assertEqual([r["text"] for r in reader.query(self.db, limited)["items"]], ["近景"])
 

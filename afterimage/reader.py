@@ -195,8 +195,8 @@ def page_ranges(rows, limit):
 
 def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, search=None,
           version=None, ref=None, detail=False, limit=24, offset=0, overview=False, reviews=None,
-          strict=False, notes=False, page_index=False):
-    """Time overlaps stay intact. Progress is applied in SQL before search, grouping or pagination."""
+          strict=False, notes=False, page_index=False, stream=False, focus=None):
+    """Apply progress before search or pagination. A streaming reader gets all matches in one pass."""
     if limit <= 0 or offset < 0 or start < 0 or end is not None and not start < end:
         raise ValueError("检查时间范围、起始位置和每页数量")
     predicates = ["m.title=?", "m.ep<=?", "(m.ep<? OR n.end<=?)"]
@@ -266,15 +266,25 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         params.append(lib.pack(picks))
         offset = 0
     if page_index:
-        times = db.execute(f"SELECT m.ep AS episode,n.start,n.end {sql} ORDER BY {order}", params)
+        extra = ",n.version||'/'||n.n AS ref" if focus else ""
+        times = db.execute(f"SELECT m.ep AS episode,n.start,n.end{extra} {sql} ORDER BY {order}", params)
+        if focus:
+            times = times.fetchall()
+            offset = next((i//limit*limit for i, row in enumerate(times) if row["ref"] == focus), offset)
         pages = page_ranges(times, limit)
         offset = min(offset, max(0, len(pages) - 1) * limit)
     statement = f"SELECT {fields} {sql} ORDER BY {order} LIMIT ? OFFSET ?"
-    rows = db.execute(statement, [scope.episode, scope.at, scope.at, *params, limit + 1, offset]).fetchall()
-    result = [_present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
-              for row in rows[:limit]]
-    for item in result:
+    rows = db.execute(statement, [scope.episode, scope.at, scope.at, *params, -1 if stream else limit+1, offset])
+
+    def present(row):
+        item = _present(db, row, detail, start, end if end is not None else math.inf, notes=notes)
         item.update(marks.get(item["ref"], {}))
+        return item
+
+    if stream:
+        return map(present, rows)
+    rows = rows.fetchall()
+    result = [present(row) for row in rows[:limit]]
     data = {"items": result, "next_offset": offset + limit if len(rows) > limit else None,
             "sampled": bool(picks)}
     if page_index:
@@ -282,12 +292,16 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     return data
 
 
-def compare(db, scope, ref, at=None):
-    """Select a short evidence sequence. A cut suggestion is never a character link."""
+def visual_record(db, scope, ref):
     data = query(db, scope, ref=ref)["items"]
     if not data or data[0]["layer"] != "visual":
         raise ValueError(UNAVAILABLE)
-    item = data[0]
+    return data[0]
+
+
+def compare(db, scope, ref, at=None):
+    """Select a short evidence sequence. A cut suggestion is never a character link."""
+    item = visual_record(db, scope, ref)
     start, end = item["start"], item["end"]
     if at is not None and not start <= at < end:
         raise ValueError("对照时间须在本条画面记录内")

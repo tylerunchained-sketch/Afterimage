@@ -128,7 +128,7 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, vi
         return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
-    if "detail_at" in facts:
+    if "detail_at" in facts and visual_type != "storyboard":
         visual_type = "detail"
     elif visual_type == "animation" and facts.get("changes") and (
             facts.get("cuts") or len(facts["changes"]) > 1):
@@ -225,7 +225,8 @@ def process(db, home, item, engine, check):
             provenance["visual_type"] = visual_type
             if not review:
                 params.update(detail=True, changes=True)
-                provenance["detail_prompt"] = lib.key(models.VISUAL["detail"])
+                if visual_type != "storyboard":
+                    provenance["detail_prompt"] = lib.key(models.VISUAL["detail"])
                 if visual_type == "animation":
                     provenance["motion_prompt"] = lib.key(models.VISUAL["motion"])
             if focus:

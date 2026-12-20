@@ -3,12 +3,13 @@ import os
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QToolTip
 
 from afterimage import desktop, library as lib, reader, ui
+from afterimage.shot_finder import ShotFinder
 from afterimage.timeline import clock_range
 from .test_storage import SyntheticLibrary
 
@@ -68,6 +69,56 @@ class TimelineTests(SyntheticLibrary):
         self.assertNotIn("pages", reader.query(self.db, scope))
         self.assertIn("01:02:03", clock_range([1, 3723, 1, 3780]))
         self.assertIn("00:01.123", clock_range([1, 1.123, 1, 1.345]))
+
+    def test_shot_finder_real_search_jump_and_clear(self):
+        mid, version = self.episode(1, 2)
+        self.episode(2, 2)
+        text = lib.pack({"raw": "大特写，手掌占据画面左侧前景。"})
+        self.db.execute("UPDATE notes SET body=? WHERE n=0", (text,))
+        p = self.open_page()
+        p.filter.setText("手伸向镜头")
+        dlg = ShotFinder(p, p.time_filters())
+        self.addCleanup(dlg.close)
+        dlg.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg.show()
+        loop = QEventLoop()
+        timer = QTimer(dlg)
+        timer.timeout.connect(lambda: loop.quit() if dlg.go.isEnabled() else None)
+        timer.start(15)
+        QTimer.singleShot(4000, loop.quit)
+        loop.exec()
+        timer.stop()
+        self.assertTrue(dlg.go.isEnabled())
+        self.assertEqual([r["id"] for r in dlg.items], [mid])
+        self.assertEqual(dlg.ref, version+"/0")
+        self.assertFalse(dlg.image.isNull())
+        self.assertTrue(dlg.jump.isEnabled())
+        self.assertGreater(dlg.photo.width(), dlg.list.width())
+        with patch.object(p, "enlarge") as show:
+            dlg.zoom()
+            p.board.click()
+            self.assertEqual(show.call_count, 2)
+        dlg.words.clear()
+        self.assertFalse(dlg.items)
+        self.assertTrue(dlg.image.isNull())
+        self.assertFalse(dlg.jump.isEnabled())
+        p.through.setText("1@2")
+        self.assertFalse(dlg.isVisible())
+        self.assertTrue(p.board.isHidden())
+        self.assertEqual(lib.get(self.db, "intent"), "")
+
+    def test_dense_context_opens_on_correct_page(self):
+        _, version = self.episode(1, 101)
+        self.db.execute("UPDATE notes SET start=n*.03,end=n*.03+.02 WHERE n>0")
+        p = self.open_page()
+        p.around(version+"/92")
+        self.assertEqual(p.offset, 80)
+        self.assertEqual(p.selected["ref"], version+"/92")
+        self.assertEqual(p.results.currentRow(), 12)
+        p.back.click()
+        self.assertEqual(p.offset, 40)
+        p.search()
+        self.assertIsNone(p.anchor)
 
     def test_hover_click_drag_and_keyboard(self):
         self.episode(1, 951)
