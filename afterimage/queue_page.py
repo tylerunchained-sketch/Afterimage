@@ -2,8 +2,8 @@
 from contextlib import closing
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QMenu, QProgressBar,
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QMenu, QProgressBar,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from . import importer, library as lib, media, progress, worker
@@ -51,6 +51,7 @@ class QueuePage(QWidget):
         self.waiting.setLayout(warning)
         self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "总进度"],
                           [0, 65, 70, 90, 106, 106, 80], 50)
+        self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.itemSelectionChanged.connect(self.selected)
         self.view.cellDoubleClicked.connect(lambda *_: self.edit())
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -61,6 +62,8 @@ class QueuePage(QWidget):
         self.down = button("下移", lambda: self.move(1))
         self.urgent = button("优先完成", self.prioritize)
         self.more = button("更多…", self.menu)
+        self.retry_button = button("", lambda: self.retry_failed(self.failures(self.selection())))
+        self.retry_button.setToolTip("只把所选失败任务放回队列，保留已完成的记录和断点")
         self.pages = QStackedWidget()
         empty = QWidget()
         image = label()
@@ -75,7 +78,8 @@ class QueuePage(QWidget):
                                 button("选择文件夹", self.pick_dir), None), None, vertical=True, gap=16))
         self.pages.addWidget(empty)
         listing = QWidget()
-        listing.setLayout(box(self.view, box(self.edit_button, self.up, self.down, self.urgent, self.more, None, gap=7),
+        listing.setLayout(box(self.view, box(self.edit_button, self.up, self.down, self.urgent, self.more,
+                                             None, self.retry_button, gap=7),
                               self.detail, vertical=True))
         self.pages.addWidget(listing)
         heading = box(self.title, self.notices, None, self.archive)
@@ -87,19 +91,38 @@ class QueuePage(QWidget):
         layout.addWidget(self.waiting)
         layout.addWidget(container, 1)
 
+    def selection(self):
+        return [self.rows[index.row()] for index in self.view.selectionModel().selectedRows()]
+
     def current(self):
-        index = self.view.currentRow()
-        if 0 <= index < len(self.rows):
-            return self.rows[index]
-        return None
+        rows = self.selection()
+        return rows[0] if len(rows) == 1 else None
+
+    @staticmethod
+    def failures(rows):
+        return [(row["id"], j["job"]) for row in rows if row["pos"] is not None
+                for j in row["jobs"] if j["state"] == "failed"]
 
     def selected(self):
-        row = self.current()
-        if not row:
+        rows = self.selection()
+        count = len(self.failures(rows))
+        self.retry_button.setText(f"重试失败项（{count}）")
+        self.retry_button.setVisible(bool(count))
+        self.more.setEnabled(bool(rows))
+        self.edit_button.setEnabled(len(rows) == 1)
+        if len(rows) != 1:
+            self.up.setEnabled(False)
+            self.down.setEnabled(False)
+            self.urgent.setEnabled(False)
+            self.urgent.setText("优先完成")
+            self.detail.setText(f"已选 {len(rows)} 条   ·   可重试 {count} 个失败任务   ·   已移出的条目会跳过" if rows
+                                else "按住 Shift 连选，按住 Ctrl 增减选择，右键可重试失败项。")
             return
+        row = rows[0]
         archived = row["pos"] is None
-        self.up.setEnabled(not archived and self.view.currentRow() > 0)
-        self.down.setEnabled(not archived and self.view.currentRow() + 1 < sum(r["pos"] is not None for r in self.rows))
+        index = self.rows.index(row)
+        self.up.setEnabled(not archived and index > 0)
+        self.down.setEnabled(not archived and index + 1 < sum(r["pos"] is not None for r in self.rows))
         self.urgent.setEnabled(not archived)
         self.urgent.setText("取消优先" if row["urgent"] else "优先完成")
         review = [j for j in row["jobs"] if j["review"] and not j.get("skip") and j["state"] != "noted"]
@@ -114,15 +137,17 @@ class QueuePage(QWidget):
             info.append("已移出，资料保留")
         if row["id"] in self.report["blocked"]:
             info.append("等待选择字幕处理方式，双击此行设置")
-        if any(j["state"] == "failed" for j in row["jobs"]):
-            info.append("有失败项，可在“更多”中重试")
+        if count:
+            info.append("Shift 连选，Ctrl 多选，右键重试失败项")
         self.detail.setText("   ·   ".join(info))
 
     def refresh(self, *_):
         status = worker.status(self.db, archived=self.archive.isChecked())
         if status == self.report:
             return
-        selected = self.current()
+        old_ids = [r["id"] for r in self.rows]
+        selected = {r["id"] for r in self.selection()}
+        focus = old_ids[self.view.currentRow()] if self.view.currentRow() >= 0 else None
         self.report = status
         self.rows = rows = status["items"]
         active = status["worker"]
@@ -217,10 +242,7 @@ class QueuePage(QWidget):
         view.blockSignals(True)
         view.setUpdatesEnabled(False)
         view.setRowCount(len(rows))
-        index = 0
         for i, row in enumerate(rows):
-            if selected and row["id"] == selected["id"]:
-                index = i
             prefix = "已移出 · " if row["pos"] is None else "优先 · " if row["urgent"] else ""
             cell(view, i, 0, prefix + row["title"], data=row["id"])
             cell(view, i, 1, row["ep"])
@@ -239,8 +261,18 @@ class QueuePage(QWidget):
                     text = f'{int(job["progress"]*100)}%'
                 cell(view, i, col, text, tip=job["error"] or f'已保存 {job["count"]} 条', color=COLORS[state])
             cell(view, i, 6, f"{int(100 * row['progress'])}%")
-        if rows and view.currentRow() != index:
-            view.setCurrentCell(index, 0)
+        # Leave Qt's Shift anchor alone during ordinary progress updates.
+        ids = [r["id"] for r in rows]
+        if ids and not old_ids:
+            view.setCurrentCell(0, 0)
+        elif ids != old_ids:
+            selection = QItemSelection()
+            for i, mid in enumerate(ids):
+                if mid in selected:
+                    selection.select(view.model().index(i, 0), view.model().index(i, view.columnCount() - 1))
+            view.selectionModel().select(selection, QItemSelectionModel.ClearAndSelect)
+            index = ids.index(focus) if focus in ids else next((i for i, mid in enumerate(ids) if mid in selected), -1)
+            view.setCurrentCell(index, 0, QItemSelectionModel.NoUpdate)
         view.setUpdatesEnabled(True)
         view.blockSignals(False)
         self.selected()
@@ -262,7 +294,7 @@ class QueuePage(QWidget):
             return False
         if self.current() in waiting:
             waiting.insert(0, waiting.pop(waiting.index(self.current())))
-        self.view.setCurrentCell(self.rows.index(waiting[0]), 3)
+        self.view.selectRow(self.rows.index(waiting[0]))
         dialog = importer.SubtitleChoice(self, waiting, start)
         if not dialog.exec():
             return False
@@ -272,7 +304,7 @@ class QueuePage(QWidget):
             if row["id"] not in self.report["blocked"]:
                 return self.window.message("这项的字幕选择已经变化，请核对后再开始。")
             pos = next(i for i, r in enumerate(self.rows) if r["id"] == row["id"])
-            self.view.setCurrentCell(pos, 3)
+            self.view.selectRow(pos)
             if dialog.choice == "edit":
                 entry = importer.editable(self.db, row["id"])
                 if entry["info"]["subtitles"]:
@@ -337,10 +369,11 @@ class QueuePage(QWidget):
             if failures:
                 self.window.report("未能加入的影片", "\n".join(failures))
 
-    def edit(self, extra_subs=()):
-        if not self.current():
-            return self.window.message("请先选择要补字幕的影片。")
-        mid = self.current()["id"]
+    def edit(self, extra_subs=(), *, mid=None):
+        if mid is None:
+            if not self.current():
+                return self.window.message("请只选择一条影片再修改或补字幕。")
+            mid = self.current()["id"]
         row = importer.editable(self.db, mid)
         previous = {k: row[k] for k in ("title", "ep", "track", "mode", "visual_type", "subs")}
         previous["subs"] = list(previous["subs"])
@@ -356,7 +389,8 @@ class QueuePage(QWidget):
                 error(self, exc)
 
     def move(self, offset):
-        lib.rearrange(self.db, self.current()["id"], "move", self.view.currentRow() + 1 + offset)
+        row = self.current()
+        lib.rearrange(self.db, row["id"], "move", self.rows.index(row) + 1 + offset)
         self.refresh()
 
     def prioritize(self):
@@ -375,15 +409,50 @@ class QueuePage(QWidget):
                     lib.relink(db, mid, path)
             background(self, check, lambda _: self.window.message("原片已重连。"), self.window.clear_message)
 
+    def retry_failed(self, failures):
+        try:
+            count = lib.retry_selected(self.db, failures)
+            self.refresh()
+            if not count:
+                return self.window.message("所选条目中已没有可重试的失败任务。")
+            hint = ""
+            if not self.report["worker"] and self.start.isEnabled():
+                hint = f"准备好后点“{self.start.text()}”。"
+            self.window.message(f"已将 {count} 个失败任务重新排队，保留已保存的进度。{hint}")
+        except Exception as exc:
+            error(self, exc)
+
     def menu(self, point=None):
-        if not self.current():
+        if point is not None:
+            index = self.view.indexAt(point)
+            if not index.isValid():
+                return
+            if not self.view.selectionModel().isRowSelected(index.row()):
+                self.view.selectRow(index.row())
+        rows = self.selection()
+        if not rows:
             return
-        row = self.current()
-        mid = row["id"]
+        failures = self.failures(rows)
         menu = QMenu(self)
-        menu.addAction("修改与选轨", lambda: self.edit())
+        if len(rows) == 1 and rows[0]["pos"] is None:
+            if any(j["state"] == "failed" for j in rows[0]["jobs"]):
+                menu.addAction("恢复到队列并重试失败项", lambda: lib.retry(self.db, rows[0]["id"]))
+        else:
+            retry = menu.addAction(f"重试失败项（{len(failures)}）", lambda: self.retry_failed(failures))
+            retry.setEnabled(bool(failures))
+        if len(rows) == 1:
+            if menu.actions():
+                menu.addSeparator()
+            self.single_actions(menu, rows[0])
+        where = self.view.viewport().mapToGlobal(point) if point is not None else self.more.mapToGlobal(self.more.rect().bottomLeft())
+        menu.exec(where)
+        menu.deleteLater()
+        self.refresh()
+
+    def single_actions(self, menu, row):
+        mid = row["id"]
+        menu.addAction("修改与选轨", lambda: self.edit(mid=mid))
         menu.addAction("重连原片…", lambda: self.relink(mid))
-        menu.addAction("重试失败项", lambda: lib.retry(self.db, mid))
         rerun = menu.addMenu("重新分析，保留旧版本")
         for layer in lib.LAYERS:
             rerun.addAction(lib.LABELS[layer], lambda checked=False, name=layer: lib.reset(self.db, mid, name))
@@ -393,9 +462,6 @@ class QueuePage(QWidget):
             menu.addAction("恢复到队列", lambda: lib.rearrange(self.db, mid, "move", len(self.rows)))
         else:
             menu.addAction("移出队列，保留资料", lambda: lib.rearrange(self.db, mid, "archive"))
-        where = self.view.viewport().mapToGlobal(point) if point is not None else self.more.mapToGlobal(self.more.rect().bottomLeft())
-        menu.exec(where)
-        self.refresh()
 
     def show_errors(self):
         titles = {row["id"]: f'{row["title"]} · 第 {row["ep"]} 集' for row in self.rows}

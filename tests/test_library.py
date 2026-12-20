@@ -50,6 +50,21 @@ class QueueTests(FilmCase):
         lib.rearrange(self.db, b, "archive")
         self.assertIsNone(lib.next_task(self.db))
 
+    def test_retry_selection_only_requeues_listed_failures_still_in_queue(self):
+        a = self.add(self.film("a.mkv"))
+        b = self.add(self.film("b.mkv"), ep=2)
+        self.db.execute("UPDATE jobs SET state='failed',error='bad' WHERE layer='visual'")
+        selected = [(mid, self.state(mid, "visual")["id"]) for mid in (a, b)]
+        self.assertEqual(lib.retry_selected(self.db, []), 0)
+        lib.rearrange(self.db, b, "archive")
+        self.db.execute("UPDATE jobs SET state='failed',error='new' WHERE layer='audio'")
+        self.assertEqual(lib.retry_selected(self.db, selected), 1)
+        self.assertEqual(lib.retry_selected(self.db, selected), 0)
+        self.assertEqual(self.state(a, "visual")["state"], "pending")
+        self.assertEqual(self.state(a, "audio")["error"], "new")
+        self.assertEqual(self.state(b, "visual")["state"], "failed")
+        self.assertIsNone(lib.medium(self.db, b)["pos"])
+
     def test_cancelled_write_and_old_version(self):
         mid = self.add(self.film())
         first = self.claim()

@@ -4,7 +4,7 @@ import time
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -35,6 +35,94 @@ class DesktopTests(FilmCase):
             if time.monotonic() >= deadline:
                 self.fail("desktop condition timed out")
             time.sleep(.03)
+
+    def test_queue_shift_ctrl_and_right_click_retry(self):
+        ids = [self.add(self.film(f"{ep}.mkv"), ep=ep) for ep in range(1, 5)]
+        self.db.execute("UPDATE jobs SET state='failed',error='offline',cursor=2,done=1 WHERE layer!='subtitles'")
+        self.db.execute("UPDATE jobs SET state='done' WHERE layer='subtitles'")
+        page = self.panel().queue
+        view = page.view
+
+        def point(row):
+            return view.visualItemRect(view.item(row, 0)).center()
+
+        def click(row, modifiers=Qt.NoModifier):
+            QTest.mouseClick(view.viewport(), Qt.LeftButton, modifiers, point(row))
+
+        def selected():
+            return {r["id"] for r in page.selection()}
+
+        click(0)
+        click(1, Qt.ShiftModifier)
+        lib.rearrange(self.db, ids[2], "first")
+        page.refresh()
+        click(3, Qt.ShiftModifier)
+        self.assertEqual(selected(), set(ids))
+        click(1, Qt.ControlModifier)
+        self.assertEqual(selected(), {ids[0], ids[2], ids[3]})
+        self.assertFalse(page.edit_button.isEnabled())
+        self.assertFalse(page.up.isEnabled())
+        self.assertIn("6", page.retry_button.text())
+        lib.rearrange(self.db, ids[1], "move", 1)
+        page.refresh()
+        self.assertEqual(selected(), {ids[0], ids[2], ids[3]})
+
+        actions = []
+
+        def retry():
+            menu = self.app.activePopupWidget()
+            try:
+                actions.extend(a.text() for a in menu.actions())
+                view.selectRow(0)  # The open menu keeps its original targets.
+                menu.actions()[0].trigger()
+            finally:
+                menu.close()
+
+        with patch.object(worker, "start") as start:
+            QTest.mouseClick(view.viewport(), Qt.RightButton, Qt.NoModifier, point(2))
+            self.assertEqual(selected(), {ids[0], ids[2], ids[3]})
+            QTimer.singleShot(0, retry)
+            view.customContextMenuRequested.emit(point(2))
+            start.assert_not_called()
+        self.assertEqual(actions, ["重试失败项（6）"])
+        for j in self.db.execute("SELECT * FROM jobs"):
+            if j["layer"] == "subtitles":
+                self.assertEqual(j["state"], "done")
+            else:
+                self.assertEqual((j["cursor"], j["done"]), (2, 1))
+                expected = ("failed", "offline") if j["media"] == ids[1] else ("pending", "")
+                self.assertEqual((j["state"], j["error"]), expected)
+        self.assertEqual(page.report["intent"], "idle")
+        self.assertEqual(len(page.report["failures"]), 2)
+        page.retry_button.click()
+        self.assertFalse(page.report["failures"])
+
+    def test_queue_select_all_archive_and_clear_selection(self):
+        a, b = self.add(self.film("a.mkv")), self.add(self.film("b.mkv"), ep=2)
+        self.db.execute("UPDATE jobs SET state='failed' WHERE layer='visual'")
+        page = self.panel().queue
+        view = page.view
+        QTest.keyClick(view, Qt.Key_A, Qt.ControlModifier)
+        self.assertEqual(len(page.selection()), 2)
+        lib.rearrange(self.db, b, "archive")
+        page.refresh()
+        self.assertEqual(page.current()["id"], a)
+        page.archive.setChecked(True)
+        QTest.keyClick(view, Qt.Key_A, Qt.ControlModifier)
+        self.assertIn("1", page.retry_button.text())
+        page.retry_button.click()
+        self.assertIsNone(lib.medium(self.db, b)["pos"])
+        self.assertEqual([f["id"] for f in page.report["failures"]], [b])
+        view.clearSelection()
+        page.archive.setChecked(False)
+        self.assertFalse(page.selection())
+        self.assertFalse(page.more.isEnabled())
+        with patch("afterimage.queue_page.QMenu") as popup:
+            page.menu(view.viewport().rect().bottomRight())
+            popup.assert_not_called()
+            page.menu(view.visualItemRect(view.item(0, 0)).center())
+            popup.assert_called_once()
+        self.assertEqual(page.current()["id"], a)
 
     def test_missing_model_pause_and_deferred_recovery(self):
         self.add(self.film())

@@ -349,14 +349,27 @@ def reset(db, mid, layer=None, *, force=True):
         _reset(db, medium(db, mid), (layer,) if layer else LAYERS, force)
 
 
+def _retry(db, mid=None, selection=None):
+    return db.execute("""UPDATE jobs SET state='pending',error='' WHERE state='failed'
+        AND media IN (SELECT id FROM media WHERE pos IS NOT NULL)
+        AND (parent IS NULL OR parent IN (SELECT version FROM jobs WHERE parent IS NULL))
+        AND (? IS NULL OR media=?)
+        AND (? IS NULL OR (media,id) IN (
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)
+        ))""", (mid, mid, selection, selection)).rowcount
+
+
+def retry_selected(db, failures):
+    """Retry only the displayed (media, job) pairs still in the queue."""
+    with transaction(db):
+        return _retry(db, selection=pack(list(failures)))
+
+
 def retry(db, mid=None):
     with transaction(db):
         if mid is not None:
             _restore_position(db, mid)
-        return db.execute("""UPDATE jobs SET state='pending',error='' WHERE state='failed'
-            AND media IN (SELECT id FROM media WHERE pos IS NOT NULL)
-            AND (parent IS NULL OR parent IN (SELECT version FROM jobs WHERE parent IS NULL))
-            AND (? IS NULL OR media=?)""", (mid, mid)).rowcount
+        return _retry(db, mid)
 
 
 def rearrange(db, mid, action, position=None):
