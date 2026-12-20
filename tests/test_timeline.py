@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QToolTip
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolTip
 
 from afterimage import desktop, library as lib, reader, ui
 from afterimage.shot_finder import ShotFinder
@@ -119,6 +119,29 @@ class TimelineTests(SyntheticLibrary):
         self.assertEqual(p.offset, 40)
         p.search()
         self.assertIsNone(p.anchor)
+
+    def test_sheet_click_reopens_the_saved_sample_and_closes_with_scope(self):
+        self.episode(1, 1)
+        p = self.open_page()
+        seen = []
+
+        def check_frame():
+            dlg = QApplication.activeModalWidget()
+            seen.append((dlg.windowTitle(), dlg.findChild(QLabel).pixmap().toImage().pixelColor(5, 5).red()))
+            p.through.setText("1@0.1")
+
+        def click_tile():
+            dlg = QApplication.activeModalWidget()
+            QTimer.singleShot(2000, dlg, dlg.reject)
+            view = dlg.findChild(QLabel)
+            QTimer.singleShot(0, dlg, check_frame)
+            QTest.mouseClick(view, Qt.LeftButton, pos=QPoint(view.width()*3//4, view.height()//2))
+
+        QTimer.singleShot(0, click_tile)
+        p.board.click()
+        self.assertEqual(seen, [("取样原图  ·  00:00:01.000", 0)])
+        self.assertIsNone(p.scope)
+        self.assertFalse(QApplication.activeModalWidget())
 
     def test_hover_click_drag_and_keyboard(self):
         self.episode(1, 951)

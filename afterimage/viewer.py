@@ -610,12 +610,14 @@ class LibraryPage(QWidget):
         from .board import build
         try:
             image = QPixmap()
-            image.loadFromData(build(self.db, self.scope, [self.selected["ref"]], neighbors=True)[0])
-            self.enlarge(image, "分镜对照  ·  灰色为前后记录，黄线为可能的切换，时间间隔不等")
+            data, meta = build(self.db, self.scope, [self.selected["ref"]], neighbors=True, interactive=True)
+            image.loadFromData(data)
+            self.enlarge(image, "分镜对照  ·  灰色为前后记录，黄线为可能的切换，时间间隔不等",
+                         meta["groups"][0]["frames"])
         except (OSError, ValueError) as exc:
             error(self, exc)
 
-    def enlarge(self, image=None, caption=None):
+    def enlarge(self, image=None, caption=None, cells=None):
         if image is None:
             if not self.frames:
                 return
@@ -624,12 +626,39 @@ class LibraryPage(QWidget):
         if image.isNull():
             raise ValueError("未找到关键帧")
         dlg = QDialog(self)
-        dlg.setWindowTitle(caption)
+        dlg.setWindowTitle(caption + ("  ·  点一格查看取样原图" if cells else ""))
         view = label()
         size = self.screen().availableGeometry().size() * .87
-        view.setPixmap(image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        scaled = image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        view.setFixedSize(scaled.size())
+        view.setPixmap(scaled)
+        if cells:
+            scope = self.scope
+
+            def open_cell(event):
+                if scope is not self.scope or event.button() != Qt.LeftButton:
+                    return
+                x = event.position().x() * image.width() / scaled.width()
+                y = event.position().y() * image.height() / scaled.height()
+                for sample in cells:
+                    left, top, right, bottom = sample["bounds"]
+                    if left <= x < right and top <= y < bottom:
+                        try:
+                            row = reader.visual_record(self.db, scope, sample["ref"])
+                            frame = next(f for f in row["frames"] if f["at"] == sample["at"])
+                            self.enlarge(QPixmap(frame["path"]), "取样原图  ·  " + lib.stamp(sample["at"]))
+                        except (OSError, ValueError, StopIteration):
+                            error(dlg, "这张取样图已不可用，请刷新资料库")
+                        return
+
+            view.setCursor(Qt.PointingHandCursor)
+            view.mousePressEvent = open_cell
+        self.through.textChanged.connect(dlg.reject)
         dlg.setLayout(box(view))
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def high_res(self):
         try:

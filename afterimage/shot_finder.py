@@ -50,7 +50,7 @@ class ShotFinder(QDialog):
         left.setFixedWidth(254)
         right = panel(self.caption, self.photo, self.excerpt, self.hint, margin=12, gap=7)
         right.layout().setStretch(1, 1)
-        foot = label("按相关程度排列。黄线提示可能的切换，点图可放大。", "muted", True)
+        foot = label("按相关程度排列。黄线提示可能的切换。点图放大，再点一格查看取样原图。", "muted", True)
         foot.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         layout = box(box(self.words, self.go), box(left, right),
                      box(foot, button("关闭", self.reject), self.jump), vertical=True)
@@ -125,7 +125,9 @@ class ShotFinder(QDialog):
         self.hint.setText(("用户有补充，请看原记录。  " if check else "") + "匹配线索   " + clues)
         self.image = QPixmap()
         try:
-            self.image.loadFromData(board.build(self.page.db, self.scope, [self.ref])[0])
+            data, meta = board.build(self.page.db, self.scope, [self.ref], interactive=True)
+            self.cells = meta["groups"][0]["frames"]
+            self.image.loadFromData(data)
         except (OSError, ValueError):
             self.photo.setText("无法读取关键帧，可查看原记录")
         self.display()
@@ -136,4 +138,4 @@ class ShotFinder(QDialog):
 
     def zoom(self):
         if not self.image.isNull() and self.page.scope is self.scope:
-            self.page.enlarge(self.image, self.caption.text())
+            self.page.enlarge(self.image, self.caption.text(), self.cells)

@@ -56,7 +56,7 @@ def _sequence(db, scope, ref, at, neighbors):
             "superseded": bool(item.get("superseded"))}
 
 
-def build(db, scope, refs, *, at=None, neighbors=False):
+def build(db, scope, refs, *, at=None, neighbors=False, interactive=False):
     """Each candidate starts a new row. Frame numbers refer to the saved input order."""
     if not refs or at is not None and len(refs) != 1:
         raise ValueError("请选择画面记录。指定时刻时只能选择一条记录。")
@@ -78,6 +78,8 @@ def build(db, scope, refs, *, at=None, neighbors=False):
         for i, f in enumerate(group["frames"]):
             y, x = divmod(i, cols)
             x, y = gap+x*(w+gap), gap+(line+y)*(h+bar+gap)
+            if interactive:
+                f["bounds"] = (x, y, x+w, y+h+bar)
             path = Path(f.pop("path"))
             try:
                 if not path.resolve().is_relative_to(root):
