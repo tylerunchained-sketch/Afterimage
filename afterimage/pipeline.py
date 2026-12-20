@@ -32,6 +32,7 @@ def resolve(cfg, kind):
 def _subtitles(db, item, check):
     sources = json.loads(item["subs"])
     cues, errors, hashes = [], [], []
+    denied = False
     for i, source in enumerate(sources, 1):
         try:
             check()
@@ -43,9 +44,11 @@ def _subtitles(db, item, check):
             hashes.append((i, fingerprint))
             cues.extend((a, b, i, text, style, raw) for a, b, text, style, raw in lines)
         except (OSError, ValueError, RuntimeError) as exc:
+            denied |= isinstance(exc, PermissionError)
             errors.append(f"字幕 {i} · {exc}")
+    failure = PermissionError if denied else ValueError
     if not cues:
-        raise ValueError(" / ".join(errors) or "未读到字幕")
+        raise failure(" / ".join(errors) or "未读到字幕")
     cues.sort(key=lambda v: v[:3])
     done, _ = lib.begin_run(db, item, {"revision": REVISION, "kind": "text", "tracks": hashes})
     # Small commits leave useful partial records after a crash even for very large tracks.
@@ -55,7 +58,7 @@ def _subtitles(db, item, check):
             for n, (a, b, track, text, style, raw) in enumerate(cues[offset:offset + 200], offset):
                 lib.record(db, item, n, a, b, text, {"raw": raw, "track": track, "style": style})
     if errors:
-        raise ValueError("已保留读到的字幕。其余出错：" + " / ".join(errors))
+        raise failure("已保留读到的字幕。其余出错：" + " / ".join(errors))
 
 
 def _boundaries(db, mid):
@@ -88,6 +91,8 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
             result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type)
             result["attempts"] = attempt + 1
             return result
+        except PermissionError:
+            raise
         except (OSError, http.client.HTTPException, models.ModelError):
             if attempt == 2:
                 raise
@@ -248,6 +253,10 @@ def process(db, home, item, engine, check):
                 provenance["focus"] = focus
                 params.update(focused=True, frames=3 if item["mode"] == "standard" else 6)
     if spec:
+        # Don't replace an existing checkpoint with a fingerprint missing the
+        # executable or a weight. A new, wholly silent track needs no model.
+        if "command" in spec and (kind == "visual" or item["version"]):
+            models.validate({kind: spec}, files=True)
         prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review,
                                       visual_type=visual_type)
         provenance.update(models.identify(spec), prompt=lib.key(prompt["messages"]))

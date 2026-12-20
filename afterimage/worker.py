@@ -82,12 +82,26 @@ def _deferred(home):
         return []
 
 
+def _hold(db, item, reason, previous=None):
+    """Leave checkpoints intact and release the engine instead of waiting with it loaded."""
+    with lib.transaction(db):
+        if not lib.active(db, item) or lib.get(db, "intent") != "run":
+            return
+        if previous:
+            db.execute("""UPDATE jobs SET state='pending',error=''
+                WHERE id=? AND revision=? AND state='failed' AND error=?""", previous)
+        db.execute("UPDATE jobs SET state='pending',error='' WHERE id=?", (item["job"],))
+        lib.put(db, "last_error", f"队列已暂停。{reason}。进度已保留，排查后点“继续处理”。")
+        lib.put(db, "intent", "pause")
+
+
 def _work(db, home):
     from . import pipeline
     engine = models.Engine()
     with lib.transaction(db):
         db.execute("UPDATE jobs SET state='pending' WHERE state='running'")
         lib.put(db, "pid", os.getpid())
+    previous_denial = None
     try:
         while True:
             if lib.get(db, "intent") == "pause":
@@ -96,17 +110,30 @@ def _work(db, home):
             item = lib.claim(db, _deferred(home))
             if not item:
                 break
+            previous, previous_denial = previous_denial, None
             try:
                 outcome = pipeline.process(db, home, item, engine, _check(db, item))
+                try:
+                    lib.finish(db, item, outcome or "done")
+                except PermissionError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    lib.finish(db, item, "failed", f"保存分析记录失败。{exc}")
             except lib.Interrupted:
                 lib.finish(db, item, "pending")
+            except models.LocalModelUnavailable as exc:
+                _hold(db, item, f"{exc}。请在模型设置中检查或暂缓该项", previous)
+                break
+            except PermissionError as exc:
+                if previous:
+                    _hold(db, item, "连续两项被系统拒绝访问，请检查文件权限和安全软件报告", previous)
+                    break
+                error = str(exc) or "系统拒绝访问"
+                lib.finish(db, item, "failed", error)
+                previous_denial = (item["job"], item["revision"], error)
             except Exception as exc:
                 lib.finish(db, item, "failed", str(exc) or type(exc).__name__)
             else:
-                try:
-                    lib.finish(db, item, outcome or "done")
-                except (OSError, ValueError) as exc:
-                    lib.finish(db, item, "failed", f"保存分析记录失败。{exc}")
                 db.execute("""UPDATE media SET urgent=0 WHERE id=? AND NOT EXISTS(
                     SELECT 1 FROM jobs j WHERE j.media=? AND j.state IN ('pending','running')
                     AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.version=j.parent)))""",

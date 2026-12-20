@@ -16,7 +16,7 @@ Afterimage 把本机视频整理成带时间的画面、声音和字幕记录。
 
 ## 第一次使用
 
-1. **下载 Windows x64 版。** 在 Releases 的 Assets 中找 `Afterimage-0.8.0-windows-x64.zip`，完整解压到本机文件夹，双击 **Afterimage.exe**。保留同目录下的 `_internal` 和 `skills`。GitHub 自动生成的 **Source code** 是源码包，运行方式见[开发环境](docs/guide.md#另建开发环境)。
+1. **下载 Windows x64 版。** 在 Releases 的 Assets 中找以 `-windows-x64.zip` 结尾的文件，完整解压到本机文件夹，双击 **Afterimage.exe**。保留同目录下的 `_internal` 和 `skills`。GitHub 自动生成的 **Source code** 是源码包，运行方式见[开发环境](docs/guide.md#另建开发环境)。
 2. **先试一小段。** Windows 包已含 Python 运行环境。导入新片需要另装 [FFmpeg 和 FFprobe](https://ffmpeg.org/download.html#build-windows)，让两条命令在 PATH 可用。在 **模型设置** 分别给画面、声音和听写选择本机模型或云端 API。可以混用 OpenAI、DeepSeek、Gemini、千问、Groq 和[自定义服务](docs/models.md)，暂时不用的项目可以稍后补做。保存后点 **小样本试跑**。云端服务会收到对应的取样图片或原声片段。
 3. **拖入视频，核对音轨和字幕。** 选“标准”，加入队列，点 **开始处理**。缺字幕时可以标记缺失继续。处理完，在 **影视资料** 填写 **本次看到**。看完两集填 `2`，第三集只看到 12 分 30 秒填 `3@12:30`。
 4. **自己查，或接着聊。** 点 **找镜头** 试试“站在人群外面”。点左侧 **接入 Agent**，把指引交给可信的本地 Agent。进入新对话请重新说明作品名和进度。关闭面板和模型后，已有图文仍可查。

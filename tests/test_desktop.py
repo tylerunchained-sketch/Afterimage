@@ -36,6 +36,25 @@ class DesktopTests(FilmCase):
                 self.fail("desktop condition timed out")
             time.sleep(.03)
 
+    def test_missing_model_pause_and_deferred_recovery(self):
+        self.add(self.film())
+        cfg = fixture(self.root)
+        cfg["visual"] = dict(cfg["visual"], command=["missing.exe", "{port}"])
+        models.save(self.home, cfg)
+        worker.start(self.db, foreground=True)
+        w = self.panel()
+        w.refresh()
+        self.assertIn("暂停", w.queue.summary.text())
+        self.assertIn("模型设置", w.queue.activity.text())
+        self.assertTrue(w.queue.start.isEnabled())
+        self.assertEqual(w.queue.start.text(), "继续处理")
+        models.save(self.home, dict(cfg, defer=["visual"]))
+        status = worker.start(self.db, foreground=True)
+        self.assertFalse(status["failures"] or status["last_error"])
+        self.assertIn("visual", status["deferred"])
+        models.save(self.home, fixture(self.root))
+        self.assertEqual(worker.start(self.db, foreground=True)["progress"], 1.)
+
     def test_first_launch_guide_is_optional_and_repeatable(self):
         w = self.panel()
         with patch("afterimage.welcome.shutil.which", return_value=None):

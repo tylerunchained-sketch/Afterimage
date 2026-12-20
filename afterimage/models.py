@@ -43,6 +43,10 @@ class ModelError(RuntimeError):
     pass
 
 
+class LocalModelUnavailable(ValueError):
+    """A shared local dependency cannot be opened. Retrying every clip cannot fix it."""
+
+
 _STORY = (
     "按镜头写简洁的中文观影笔记，读者看不到图片。每镜先概括主要人物或物件、景别、朝向和发生的变化。再补充能帮助理解的视线、微表情、手势、人与物的接触、衣着、环境与构图光色。"
     "对照每张图，注意上一张未露出而下一张露出的部分。看得出是人或常见物就用自然称呼。遮挡物看不全时只写颜色、形状和位置，勿猜场所、用途、画外环境或遮挡处。"
@@ -89,13 +93,13 @@ VISUAL = {
 def _weights(path):
     file = Path(path)
     if not file.is_file():
-        raise ValueError(f"找不到权重 {file.name}")
+        raise LocalModelUnavailable(f"找不到权重 {file.name}")
     parts = re.fullmatch(r"(.+)-00001-of-(\d{5})\.gguf", file.name, re.I)
     if parts:
         for i in range(2, int(parts[2]) + 1):
             shard = file.with_name(f"{parts[1]}-{i:05d}-of-{parts[2]}.gguf")
             if not shard.is_file():
-                raise ValueError(f"缺少分片 {shard.name}")
+                raise LocalModelUnavailable(f"缺少分片 {shard.name}")
 
 
 def validate(cfg, *, files=False):
@@ -139,7 +143,7 @@ def validate(cfg, *, files=False):
                     raise ValueError(f"{field} 需要以 / 开始的本机路径")
             if check_files:
                 if not Path(cmd[0]).is_file():
-                    raise ValueError("找不到自管服务的可执行文件")
+                    raise LocalModelUnavailable("找不到自管服务的可执行文件")
                 for token in cmd[1:]:
                     if token.lower().endswith(".gguf"):
                         _weights(Path(spec.get("cwd", ""), token))
@@ -297,7 +301,16 @@ class Engine:
                 port = sock.getsockname()[1]
             root = f"http://127.0.0.1:{port}"
             argv = [a.replace("{port}", str(port)) for a in spec["command"]]
-            self.child = Child(argv, spec.get("cwd"))
+            try:
+                self.child = Child(argv, spec.get("cwd"))
+            except PermissionError as exc:
+                raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查权限和安全软件报告") from exc
+            except FileNotFoundError as exc:
+                raise LocalModelUnavailable("找不到本机模型服务或其工作目录") from exc
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (225, 226, 577, 1260):
+                    raise LocalModelUnavailable("本机模型服务被系统拦截，请检查安全软件报告") from exc
+                raise
             try:
                 while True:
                     check()
@@ -307,6 +320,8 @@ class Engine:
                     try:
                         _request(root + spec.get("health", "/health"), 1.5, key_env=spec.get("key_env"))
                         break
+                    except PermissionError as exc:
+                        raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查网络和安全软件报告") from exc
                     except (OSError, http.client.HTTPException, ModelError):
                         if time.monotonic() - started >= spec.get("startup", 240):
                             raise ModelError("自管模型启动超时，请检查启动参数和资源") from None

@@ -184,6 +184,9 @@ class QueuePage(QWidget):
             self.steps.show()
         if status["last_error"]:
             activity = status["last_error"][:140]
+            if paused:
+                headline = "队列已暂停"
+                self.steps.hide()
         elif status["interrupted"]:
             activity = "上次处理意外中断，继续时会从已保存的位置恢复。"
         elif active and status["intent"] in ("release", "stop", "quit"):

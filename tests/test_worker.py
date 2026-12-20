@@ -167,3 +167,133 @@ class WorkerTests(FilmCase):
             models.validate(cfg, files=True)
         (self.root / "weights-00002-of-00002.gguf").touch()
         models.validate(cfg, files=True)
+
+    def test_access_denied_pauses_without_losing_checkpoint(self):
+        self.add(self.film(seconds=16))
+        self.add(self.film("next.mkv"), ep=2)
+        models.save(self.home, fixture(self.root))
+        original = models.Engine.ask
+        calls = []
+
+        def denied(engine, *args, **kwargs):
+            calls.append(args[1])
+            if len(calls) > 1:
+                raise PermissionError("拒绝访问")
+            return original(engine, *args, **kwargs)
+
+        with patch.object(models.Engine, "ask", denied):
+            result = worker.start(self.db, foreground=True)
+        self.assertEqual(calls, ["visual"] * 3)
+        self.assertEqual(result["intent"], "pause")
+        self.assertIn("拒绝访问", result["last_error"])
+        self.assertFalse(result["worker"] or result["failures"] or runtime.busy(self.home, "engine"))
+        self.assertEqual(len(result["ready"]), 2)
+        first = tuple(self.db.execute("SELECT * FROM notes").fetchone())
+        self.assertEqual(worker.status(self.db)["last_error"], result["last_error"])
+        resumed = worker.start(self.db, foreground=True)
+        self.assertFalse(resumed["last_error"] or resumed["failures"])
+        self.assertEqual(resumed["progress"], 1.)
+        self.assertEqual(first, tuple(self.db.execute(
+            "SELECT * FROM notes WHERE version=? AND n=0", (first[0],)).fetchone()))
+        self.assertEqual(len(self.calls()), self.db.execute("SELECT count(*) FROM notes").fetchone()[0])
+
+    def test_missing_or_denied_launcher_stops_before_next_job(self):
+        self.add(self.film())
+        self.add(self.film("next.mkv"), ep=2)
+        cfg = fixture(self.root)
+        cfg["visual"]["command"][0] = str(self.root / "missing.exe")
+        models.save(self.home, cfg)
+        report = worker.start(self.db, foreground=True)
+        self.assertEqual(report["intent"], "pause")
+        self.assertIn("模型设置", report["last_error"])
+        self.assertFalse(report["failures"])
+        models.save(self.home, fixture(self.root))
+        with patch.object(models, "Child", side_effect=PermissionError("拒绝访问")) as child:
+            report = worker.start(self.db, foreground=True)
+        self.assertEqual(child.call_count, 1)
+        self.assertFalse(report["failures"])
+        self.assertEqual(report["intent"], "pause")
+        self.assertIn("拒绝访问", report["last_error"])
+        self.assertEqual(worker.start(self.db, foreground=True)["progress"], 1.)
+
+    def test_isolated_file_denials_do_not_pause_other_jobs(self):
+        self.add(self.film())
+        self.add(self.film("next.mkv"), ep=2)
+        with patch.object(pipeline, "process", side_effect=[
+            PermissionError("one"), "noted", PermissionError("other"), ValueError("unrelated")
+        ]) as work:
+            status = worker.start(self.db, foreground=True)
+        self.assertEqual(work.call_count, 4)
+        self.assertEqual(status["intent"], "idle")
+        self.assertEqual(len(status["failures"]), 3)
+
+    def test_denied_subtitles_are_detected_across_items(self):
+        path = self.film(embedded=True)
+        self.add(path, subs=["#2"])
+        self.add(self.film("next.mkv", embedded=True), ep=2, subs=["#2"])
+        with patch.object(pipeline.media, "read_subs", side_effect=PermissionError("access")) as read:
+            status = worker.start(self.db, foreground=True)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(status["intent"], "pause")
+        self.assertFalse(status["failures"])
+        self.assertTrue(all(j["state"] == "pending" for row in status["items"] for j in row["jobs"]))
+
+    def test_checkpoint_survives_missing_model_and_blocked_launch(self):
+        self.add(self.film(seconds=16))
+        cfg = fixture(self.root)
+        weight = self.root / "vision.gguf"
+        weight.touch()
+        cfg["visual"]["command"].append(str(weight))
+        models.save(self.home, cfg)
+        original = models.Engine.ask
+
+        def interrupt(engine, *args, **kwargs):
+            if self.db.execute("SELECT 1 FROM notes").fetchone():
+                worker.control(self.db, "release")
+                raise lib.Interrupted
+            return original(engine, *args, **kwargs)
+
+        def checkpoint():
+            return tuple(self.db.execute("SELECT version,done,cursor FROM jobs WHERE layer='visual'").fetchone())
+
+        with patch.object(models.Engine, "ask", interrupt):
+            worker.start(self.db, foreground=True)
+        first = checkpoint()
+        self.assertEqual(first[1], 1)
+        away = weight.rename(self.root / "away.gguf")
+        status = worker.start(self.db, foreground=True)
+        self.assertIn("权重", status["last_error"])
+        self.assertEqual(checkpoint(), first)
+        away.rename(weight)
+        blocked = OSError("blocked")
+        blocked.winerror = 225
+        with patch.object(models, "Child", side_effect=blocked) as child:
+            status = worker.start(self.db, foreground=True)
+        self.assertEqual(child.call_count, 1)
+        self.assertIn("拦截", status["last_error"])
+        self.assertEqual(checkpoint(), first)
+
+    def test_access_denied_does_not_override_stop(self):
+        self.add(self.film())
+
+        def stop(*args):
+            worker.control(self.db, "stop")
+            raise models.LocalModelUnavailable("blocked")
+
+        with patch.object(pipeline, "process", stop):
+            status = worker.start(self.db, foreground=True)
+        self.assertEqual(status["intent"], "stop")
+        self.assertTrue(status["ready"])
+        self.assertFalse(status["failures"] or status["last_error"])
+
+    def test_permission_failure_on_publish_pauses_and_reuses_notes(self):
+        self.add(self.film())
+        self.add(self.film("next.mkv"), ep=2)
+        models.save(self.home, fixture(self.root))
+        with patch("afterimage.locations.publish", side_effect=PermissionError("blocked")):
+            status = worker.start(self.db, foreground=True)
+        self.assertEqual(status["intent"], "pause")
+        self.assertFalse(status["failures"])
+        self.assertEqual([c[1] for c in self.calls()], ["visual", "visual"])
+        self.assertEqual(worker.start(self.db, foreground=True)["progress"], 1.)
+        self.assertEqual([c[1] for c in self.calls()], ["visual", "visual", "audio", "audio"])
