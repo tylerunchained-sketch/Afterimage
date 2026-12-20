@@ -36,6 +36,8 @@ class ObservationTests(FilmCase):
             with lib.transaction(self.db):
                 for n, text in enumerate(raw if kind == "audio" else [quoted]):
                     body = {"raw": text, "flags": ["输出未完"] if n == 3 else []}
+                    if n == 1:
+                        body["level_rises_relative"] = [.25, .78]
                     lib.record(self.db, item, n, n, n+1, text[:120], body)
             lib.finish(self.db, item, "done")
         scope = reader.Scope("海岸", 1)
@@ -44,12 +46,16 @@ class ObservationTests(FilmCase):
             audio = [r for r in items if r["layer"] == "audio"]
             self.assertEqual([reader.AUDIO_QUOTE in r.get("flags", []) for r in audio], [True, False, True, False])
             self.assertEqual(audio[0]["text"], quoted if notes else quoted[:120])
+            self.assertEqual(audio[1].get("level_rises_relative"), [.25, .78] if notes else None)
+            self.assertNotIn("level_rises_relative", audio[0])
             self.assertNotIn("source", audio[0])
             self.assertTrue(all("flags" not in r for r in items if r["layer"] != "audio"))
             self.assertIn(lib.BAD_CLOCK, audio[3]["flags"])
             self.assertIn("回听核实", str(audio[3]["flags"]))
         detail = reader.query(self.db, scope, ref=audio[0]["ref"])["items"][0]
         self.assertEqual(detail["evidence"], {"raw": quoted, "flags": []})
+        part = reader.context(self.db, reader.Scope("海岸", 1, 1.7), audio[0]["ref"], notes=True)
+        self.assertNotIn("level_rises_relative", str(part))
         self.assertIsNone(lib.next_task(self.db))
 
     def test_recheck_between_two_shot_rows_does_not_hide_the_second(self):

@@ -130,6 +130,8 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False, ends=False)
                     result[field] = json.loads(row[field])
     elif notes:
         result["text"] = row["full_text"] or result["text"]
+        if row["layer"] == "audio" and row["rises"] and row["rises"] != "[]":
+            result["level_rises_relative"] = json.loads(row["rises"])
     if row["start"] < low or row["end"] > high:
         result["overlaps_edge"] = True
     if row["gap"]:
@@ -270,7 +272,8 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
     if detail:
         fields += ",n.body,r.provenance"
     if notes:
-        fields += """,json_extract(n.body,'$.cuts') cuts,json_extract(n.body,'$.changes') changes"""
+        fields += """,json_extract(n.body,'$.cuts') cuts,json_extract(n.body,'$.changes') changes,
+            json_extract(n.body,'$.level_rises_relative') rises"""
     fields += "," + (_REPLACED if version or reviews is not None else "0") + " AS replaced"
     order = "m.ep,m.id,n.start,n.end,r.layer,r.created,n.n"
     picks = _landmarks(db, sql, params, order, offset, limit) if overview else None
