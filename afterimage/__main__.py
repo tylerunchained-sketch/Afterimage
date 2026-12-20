@@ -145,6 +145,7 @@ def parser():
     photos.add_argument("--cue", help="找含此称呼的字幕前后几秒，不能据此认定身份")
     photos.add_argument("--words", help="按画面描述和动作线索进一步筛选并排序")
     purpose = photos.add_mutually_exclusive_group()
+    purpose.add_argument("--scan", action="store_true", help="配合 --name 和 --words，在一页短摘录中兼查人物和动作漏项")
     purpose.add_argument("--wider", action="store_true", help="按参考图查询时也列依据较弱的相似画面")
     purpose.add_argument("--suggest", action="store_true", help="按名挑有助补充参考的不同角度供用户确认")
     purpose.add_argument("--leads", action="store_true", help="单独找容易漏掉的外观和连续动作线索，须回看")
@@ -293,7 +294,7 @@ def read(db, a):
     if c == "portraits":
         from . import portraits
         return portraits.find(db, scope, name=a.name, cue=a.cue, kind=a.kind, words=a.words,
-                              wider=a.wider, suggest=a.suggest, leads=a.leads, all_frames=a.all_frames,
+                              wider=a.wider, suggest=a.suggest, leads=a.leads, all_frames=a.all_frames, scan=a.scan,
                               limit=a.limit, offset=a.offset,
                               out=a.out, neighbors=a.neighbors, episodes=a.episodes, start=a.start, end=a.end)
     if c == "mark":

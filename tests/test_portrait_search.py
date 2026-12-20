@@ -505,3 +505,77 @@ class SearchTests(SyntheticLibrary):
         self.assertFalse(self.find(self.early, words="转身")["unresolved"])
         self.assertFalse(self.find(words="转身", episodes=[1])["unresolved"])
         self.assertNotIn("unresolved", self.find(words="转身", cue="鹿"))
+
+    def test_scan_interleaves_once_before_pagination_and_keeps_unresolved_text_anonymous(self):
+        for ep in range(3, 8):
+            self.record(self.add(ep=ep), "red")
+        self.scope = reader.Scope("甲", 7)
+        self.db.execute("UPDATE notes SET body=?", (json.dumps({"visible": "黑发少年转身，手里有一把伞。"}),))
+        self.build([[region()], [], [], [region(.95)], [], [], [region(.33)], [],
+                    [region(.42)], [region(.78)], [region(.71)]])
+        self.mark()
+        before = list(self.db.iterdump())
+        def page(offset, limit):
+            return self.cli("portraits", "--words", "转身", "--scan", "--name", "鹿",
+                            "--limit", str(limit), "--offset", str(offset), through="7")
+        result = page(0, 20)
+        self.assertEqual([x["status"] for x in result["items"]],
+                         ["confirmed", "strong", "similar", "lead", "strong", "unresolved", "strong"])
+        self.assertEqual(len({x["ref"] for x in result["items"]}), 7)
+        self.assertEqual([p["next_offset"] for p in (page(0, 3), page(3, 3), page(6, 3))], [3, 6, None])
+        self.assertEqual(result["items"], [x for i in (0, 3, 6) for x in page(i, 3)["items"]])
+        self.assertEqual(page(12, 1)["items"], [])
+        self.assertEqual(result["items"][0]["portrait_at"], 0.)
+        unknown = result["items"][5]
+        self.assertIn("转身", unknown["text"])
+        self.assertFalse({"portrait_at", "name", "box", "point", "pick"} & set(unknown))
+        self.assertEqual(before, list(self.db.iterdump()))
+
+    def test_scan_keeps_top_action_even_when_later_records_have_named_matches(self):
+        self.record(self.add(ep=3), "blue")
+        self.scope = reader.Scope("甲", 3)
+        self.build([[region()], [], [], [], [], [], [region(.95)]])
+        self.mark()
+        # A character in the first frame must not acquire the other person's action.
+        note = "图1 少年停在窗边。图3 切到一名女子撑伞。"
+        self.db.execute("UPDATE notes SET body=?", (json.dumps({"visible": note}),))
+        self.db.execute("UPDATE notes SET body=? WHERE version=?",
+                        (json.dumps({"visible": "雨中撑伞", "flags": ["有遮挡"]}), reader._ref(self.refs[1])[0]))
+        result = portraits.find(self.db, self.scope, name="鹿", words="雨中撑伞", scan=True, limit=2)
+        named, action = result["items"]
+        self.assertEqual(action["status"], "unresolved")
+        self.assertEqual(action["ref"], self.refs[1])
+        self.assertEqual(action["flags"], ["有遮挡"])
+        self.assertEqual(named["status"], "confirmed")
+        self.assertIn("女子撑伞", named["text"])
+        self.assertNotIn("name", named)
+        self.assertIn("动作可能是别人做的", result["notice"])
+
+    def test_scan_respects_late_names_without_an_index_and_keeps_corrections(self):
+        self.db.execute("UPDATE notes SET body=?", (json.dumps({"visible": "背影停在门口。"}),))
+        opts = dict(scan=True, words="门口", name="鹿")
+        def read(scope, **kw):
+            return portraits.find(self.db, scope, **opts, **kw)
+        early = read(self.early)
+        self.mark(1, episode=1, visible_from="1")
+        self.assertEqual(read(self.early)["items"][0]["status"], "confirmed")
+        limited, = read(self.early, start=1.5)["items"]
+        self.assertEqual(limited["status"], "unresolved")
+        self.assertTrue(limited["overlaps_edge"])
+        self.assertEqual(read(reader.Scope("甲", 1, 3.9))["items"], [])
+        self.assertEqual(early["indexed"], 0)
+        self.assertEqual(read(self.scope, episodes=[2])["items"][0]["status"], "unresolved")
+        baseline = read(self.early)
+        user.mark(self.db, self.scope, self.refs[0], "鹿", 1., .3, .3, exclude=True)
+        user.check(self.db, self.scope, self.refs[0], "correction", "门外还有一个人")
+        self.assertEqual(read(self.early), baseline)
+        row, = read(self.scope, episodes=[1])["items"]
+        self.assertEqual(row["status"], "unresolved")
+        self.assertEqual(row["user_check"]["comment"], "门外还有一个人")
+        for kw in ({"out": self.root/"test.jpg"}, {"leads": True}, {"cue": "鹿"}, {"all_frames": True}):
+            with self.assertRaises(ValueError):
+                read(self.scope, **kw)
+        with self.assertRaises(ValueError):
+            portraits.find(self.db, self.scope, name="鹿", scan=True)
+        with self.assertRaises(ValueError):
+            self.cli("portraits", "--scan", "--words", "背影")

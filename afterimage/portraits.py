@@ -5,6 +5,7 @@ import math
 import re
 from collections import defaultdict
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -147,8 +148,76 @@ def _priority(hit):
     return int(hit.i >= 0)
 
 
+def _reading_order(records, best):
+    """Alternate a named lead and the next text result, with one shared cursor per list."""
+    direct = (r for r in records if r["ref"] in best and best[r["ref"]][1] != "lead")
+    text = iter(records)
+    seen = set()
+    while True:
+        for source in (direct, text):
+            record = next((r for r in source if r["ref"] not in seen), None)
+            if record is None:
+                if source is text:
+                    return
+                continue
+            seen.add(record["ref"])
+            yield record
+
+
+def _scan(pictures, marks, name, records, start, end, offset, limit):
+    """One reading budget for appearance matches, weak leads and action-only evidence."""
+    _, hits = _matches(pictures, name)
+    best = {}
+    for hit in hits:
+        if hit is None:
+            continue
+        frame = hit.view.frame
+        ref = frame["ref"]
+        priority = _priority(hit)
+        if ref not in best or priority > best[ref][0]:
+            status = hit.status if hit.primary else "lead"
+            if hit.details.get("strength") == "strong":
+                status = "strong"
+            best[ref] = priority, status, frame["at"]
+    # Confirmed points need no detector. Filter by search time as well as
+    # viewing scope, including when the containing record straddles a filter.
+    for ref, times in marks.items():
+        for at, labels in sorted(times.items()):
+            if at < start or end is not None and at >= end:
+                continue
+            yes, no = set(), set()
+            for m in labels:
+                if m["name"] == name:
+                    (no if m.get("excluded") else yes).add((m["x"], m["y"]))
+            if yes - no:
+                best[ref] = 6, "confirmed", at
+                break
+
+    # Paginate after merging. Weak visual evidence never pushes a better
+    # text-only clue further down the text list.
+    items = []
+    stop = offset + limit
+    for record in islice(_reading_order(records, best), min(offset, len(records)), min(stop, len(records))):
+        clue = best.get(record["ref"])
+        item = {k: record[k] for k in ("ref", "episode", "text", "flags", "user_check", "overlaps_edge",
+                                       "review", "superseded")
+                if k in record}
+        if clue is None:
+            item.update(status="unresolved", start=record["start"])
+        else:
+            item.update(status=clue[1], portrait_at=clue[2])
+        items.append(item)
+    return dict(items=items, next_offset=stop if stop < len(records) else None,
+                notice="摘录可能跨镜头。portrait_at 只定位人物线索，动作可能是别人做的。仅 confirmed 已标记，"
+                       "lead 是弱线索，unresolved 仅匹配画面词。没认出不代表缺席。用 board 核对主体。")
+
+
 def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., end=None, words=None, cue=None,
-         limit=8, offset=0, wider=False, all_frames=False, out=None, suggest=False, leads=False, neighbors=False):
+         limit=8, offset=0, wider=False, all_frames=False, out=None, suggest=False, leads=False, neighbors=False,
+         scan=False):
+    if scan and (not name or not words or cue or wider or suggest or leads
+                 or all_frames or out is not None or neighbors):
+        raise ValueError("--scan 需要 --name 和 --words，只返回短摘录。查字幕、补图或制作图片请分开执行。")
     if neighbors and out is None:
         raise ValueError("--neighbors 需要和 --out 一起使用")
     if (limit < 1 or offset < 0 or kind and kind not in index.PROFILES
@@ -165,7 +234,10 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
     ranks, word_hits = {}, []
     if words:
         from .cinema import find as shots
-        word_hits = shots(db, scope, words, limit=None, **filters)["items"]
+        word_hits = shots(db, scope, words, limit=None, scan=scan, **filters)["items"]
+        if scan:
+            page = _scan(pictures, marks, name, word_hits, start, end, offset, limit)
+            return dict(page, references=len(refs.get(name, ())), **counts)
         ranks = {item["ref"]: i for i, item in enumerate(word_hits)}
     best = {}
     results = _named(pictures, name, wider, suggest, leads) if name else _browse(pictures)

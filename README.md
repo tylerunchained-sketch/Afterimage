@@ -114,11 +114,14 @@ $range = @('--title', '海岸', '--through', '3@12:30')
 .\Afterimage.cmd cast @range
 .\Afterimage.cmd portraits @range --cue '小鹿' --limit 4 --out '称呼附近.jpg'
 .\Afterimage.cmd portraits @range --name '小鹿' --words '雨伞' --limit 6
+.\Afterimage.cmd portraits @range --name '小鹿' --words '站在人群外面' --scan --limit 12
 ```
 
 以上作品和路径仅作示例。以 `works` 的作品名为准。把示例中的 `版本/序号` 换成结果里的画面 `ref`。分镜图保存在指定的新文件中，已有文件不会被覆盖。各命令支持 `--help`，管理操作见 [Agent 操作说明](skills/afterimage/references/operations.md)。默认标准输出是 UTF-8 JSON，执行失败时错误写到标准错误。作为本地 Agent 使用，可直接调用项目的 `.venv/Scripts/python.exe -m afterimage`。无需打开图形界面。
 
 如果只记得一个大概印象，Agent 可用 `shots --scan` 先读更多候选的短摘录，挑出一两处再用 `get` 或 `board` 核实。这个选项按不同来源计数，同一记录只出现一次。省略的部分可能包括否定、人物变化或剪辑，不能直接据此引用。
+
+聊到具体角色时，`portraits --name … --words … --scan` 把有人物线索和只匹配画面词的记录放在同一页。即使背影没认出来，也可能从动作或构图找到这段。人物出现和动作发生可能在不同镜头，回看时要分别核实。详见[角色检索](docs/characters.md)。
 
 原片连看用条目编号，示例里的 7 取自查询结果的 `id`。起点包含在内，终点不包含。要逐帧看这一小段，把 `--count 8` 换成 `--every-frame`。图片用 `SRC` 和临时序号标注，实际时间以返回的 `at` 为准。有些片源的时间精确到小数点后六位，点查原片时保留原数值。整张图过高时可以分段获取。
 
