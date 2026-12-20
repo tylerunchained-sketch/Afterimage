@@ -32,7 +32,7 @@ def start(db, *, foreground=False):
         return {**snapshot, "requested": "waiting",
                 "message": "待选字幕的影片暂未开始。可补选字幕、标记缺失继续，或明确启用原声听写。"}
     if not busy(home) and busy(home, "engine"):
-        raise Busy("试跑正在使用模型，请等它结束后再启动队列")
+        raise Busy("试跑或角色索引正在使用模型，请等它结束后再启动队列")
     control(db, "run")
     if foreground:
         return run(home)
@@ -112,7 +112,15 @@ def _work(db, home):
                 break
             previous, previous_denial = previous_denial, None
             try:
-                outcome = pipeline.process(db, home, item, engine, _check(db, item))
+                check = _check(db, item)
+                if item["layer"] == "portraits":
+                    from . import portrait_runner
+                    engine.close()
+                    check(force=True)
+                    portrait_runner.queued(db, item, check)
+                    outcome = None
+                else:
+                    outcome = pipeline.process(db, home, item, engine, check)
                 try:
                     lib.finish(db, item, outcome or "done")
                 except PermissionError:
@@ -175,7 +183,8 @@ def status(db, *, archived=False):
     deferred = _deferred(lib.home_of(db))
     rows = {m["id"]: {k: m[k] for k in ("id", "title", "ep", "mode", "duration", "pos", "urgent", "track")}
             | {"jobs": [], "asr": json.loads(m["subs"]) == lib.ASR,
-               "visual_type": json.loads(m["info"]).get("visual_type", "general")} for m in db.execute(
+               "portrait_kind": (info := json.loads(m["info"])).get("portrait_kind"),
+               "visual_type": info.get("visual_type", "general")} for m in db.execute(
                 "SELECT * FROM media WHERE pos IS NOT NULL OR ? ORDER BY pos IS NULL,pos,id", (archived,))}
     failures, blocked = [], []
     for job in db.execute("""SELECT j.*,json_extract(r.provenance, '$.focus') focus FROM jobs j
@@ -186,6 +195,8 @@ def status(db, *, archived=False):
             continue
         state = job["state"]
         layer = job["layer"]
+        if layer == "portraits" and state == "missing":
+            continue
         kind = "asr" if row["asr"] and layer == "subtitles" else layer
         if kind in deferred and (state == "pending" or state == "running" and not active):
             state = "deferred"

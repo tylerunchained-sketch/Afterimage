@@ -148,14 +148,30 @@ def save_batch(db, scope, profile, batch):
             raise ValueError("资料已变化，请按当前范围继续建立索引")
 
 
-def _features(db, scope, kind, load, *, episodes, start, end):
+def extract(model, images, dim):
+    """Run one batch of encoded samples. Preserve input order across image sizes."""
+    groups, output = {}, [None] * len(images)
+    for i, data in enumerate(images):
+        image = model.cv.imdecode(np.frombuffer(data, np.uint8), model.cv.IMREAD_COLOR)
+        if image is not None:
+            groups.setdefault(image.shape, []).append((i, image))
+    for group in groups.values():
+        detections = model([image for _, image in group])
+        for (i, _), results in zip(group, detections, strict=True):
+            output[i] = pack(results, dim)
+    return output
+
+
+def _features(db, scope, kind, load, *, episodes=(), start=0., end=None, mid=None,
+              check=lambda: None, report=lambda done, total: None, infer=None):
     profile, dim = (BODIES if kind in BODIES else PROFILES)[kind]
     ready = available(db)
     marks = references(db, scope)
     queue = []
     reused = missing = indexed = boxes = 0
-    for row in frames(db, scope, episodes=episodes, start=start, end=end, marked=marks):
-        if (episodes and row["ep"] not in episodes or row["at"] < start
+    for row in frames(db, scope, episodes=episodes, mid=mid, start=start, end=end, marked=marks):
+        check()
+        if (mid is not None and row["id"] != mid or episodes and row["ep"] not in episodes or row["at"] < start
                 or end is not None and row["at"] >= end):
             continue
         blob = cached(db, row, profile) if ready else None
@@ -167,28 +183,33 @@ def _features(db, scope, kind, load, *, episodes, start, end):
             except (TypeError, ValueError):
                 pass
         queue.append(row)
+    total = reused + len(queue)
+    report(reused, total)
     model = None
     for offset in range(0, len(queue), 12):
-        groups = {}
+        check()
+        rows, images = [], []
         for row in queue[offset:offset+12]:
             try:
-                data = image_bytes(db, row)
+                images.append(image_bytes(db, row))
+                rows.append(row)
             except (OSError, ValueError):
                 missing += 1
-                continue
+        if not images:
+            continue
+        if infer is None:
             if model is None:
                 model = load()
-            image = model.cv.imdecode(np.frombuffer(data, np.uint8), model.cv.IMREAD_COLOR)
-            if image is None:
+            output = extract(model, images, dim)
+        else:
+            output = infer(images)
+        batch = []
+        for row, blob in zip(rows, output, strict=True):
+            if blob is None:
                 missing += 1
                 continue
-            groups.setdefault(image.shape, []).append((row, image))
-        batch = []
-        for group in groups.values():
-            output = model([image for _, image in group])
-            for (row, _), results in zip(group, output, strict=True):
-                batch.append((row, pack(results, dim)))
-                boxes += len(results)
+            boxes += len(unpack(blob, dim))
+            batch.append((row, blob))
         if not batch:
             continue
         with lib.transaction(db):
@@ -197,6 +218,7 @@ def _features(db, scope, kind, load, *, episodes, start, end):
                 ready = True
             save_batch(db, scope, profile, batch)
         indexed += len(batch)
+        report(reused + indexed, total)
     return {"kind": kind, "indexed": indexed, "reused": reused, "unreadable": missing,
             "regions": boxes, "complete": not missing}
 

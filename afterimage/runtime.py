@@ -72,9 +72,10 @@ def _own_child(process):
 
 
 class Child:
-    def __init__(self, argv, cwd=None):
-        self.proc = sp.Popen(argv, cwd=cwd, creationflags=HIDDEN, stdin=sp.DEVNULL,
-                             stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    def __init__(self, argv, cwd=None, *, pipes=False):
+        stream = sp.PIPE if pipes else sp.DEVNULL
+        self.proc = sp.Popen(argv, cwd=cwd, creationflags=HIDDEN, stdin=stream,
+                             stdout=stream, stderr=sp.DEVNULL)
         try:
             self.release = _own_child(self.proc) if os.name == "nt" else lambda: None
         except BaseException:

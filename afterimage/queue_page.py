@@ -6,7 +6,7 @@ from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QMenu, QMessageBox, QProgressBar,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from . import importer, library as lib, locations, media, progress, worker
+from . import importer, library as lib, locations, media, portrait_setup, presets, progress, worker
 from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
 
 COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "deferred": "#846126",
@@ -50,8 +50,8 @@ class QueuePage(QWidget):
         warning.setStretch(0, 1)
         warning.setContentsMargins(15, 9, 12, 9)
         self.waiting.setLayout(warning)
-        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "总进度"],
-                          [0, 65, 70, 90, 106, 106, 80], 50)
+        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "角色索引", "总进度"],
+                          [0, 54, 60, 80, 92, 92, 88, 76], 50)
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.itemSelectionChanged.connect(self.selected)
         self.view.cellDoubleClicked.connect(lambda *_: self.edit())
@@ -130,6 +130,8 @@ class QueuePage(QWidget):
         done = sum(j["state"] == "done" for j in review)
         info = [f'条目 #{row["id"]}', lib.LABELS[row["visual_type"]], format_time(row["duration"]),
                 f'音轨 #{row["track"]}' if row["track"] is not None else "无音轨"]
+        if row["portrait_kind"]:
+            info.append(f'自动角色索引 · {lib.LABELS[row["portrait_kind"]]}')
         if review:
             info.append(f"复核 {done}/{len(review)}")
         if row["noted"]:
@@ -248,8 +250,12 @@ class QueuePage(QWidget):
             cell(view, i, 0, prefix + row["title"], data=row["id"])
             cell(view, i, 1, row["ep"])
             cell(view, i, 2, lib.LABELS[row["mode"]])
-            for col, layer in enumerate(lib.LAYERS, 3):
+            for col, layer in enumerate((*lib.LAYERS, "portraits"), 3):
                 jobs = [j for j in row["jobs"] if j["layer"] == layer and not j.get("skip")]
+                if not jobs:
+                    cell(view, i, col, "待画面" if row["portrait_kind"] else "—",
+                         tip="右键修改分析预设，或单独补建角色索引", color=COLORS["pending"])
+                    continue
                 job = next((j for state in ("running", "failed", "pending", "deferred") for j in jobs if j["state"] == state),
                            jobs[0])
                 state = job["state"]
@@ -261,7 +267,7 @@ class QueuePage(QWidget):
                 elif state == "running" and job["progress"]:
                     text = f'{int(job["progress"]*100)}%'
                 cell(view, i, col, text, tip=job["error"] or f'已保存 {job["count"]} 条', color=COLORS[state])
-            cell(view, i, 6, f"{int(100 * row['progress'])}%")
+            cell(view, i, 7, f"{int(100 * row['progress'])}%")
         # Leave Qt's Shift anchor alone during ordinary progress updates.
         ids = [r["id"] for r in rows]
         if ids and not old_ids:
@@ -498,6 +504,9 @@ class QueuePage(QWidget):
         else:
             retry = menu.addAction(f"重试失败项（{len(failures)}）", lambda: self.retry_failed(failures))
             retry.setEnabled(bool(failures))
+        if any(row["pos"] is not None for row in rows):
+            menu.addAction("修改分析预设…", lambda: self.show_dialog(presets.Presets(self, rows)))
+        menu.addAction("补建角色索引…", lambda: self.show_dialog(portrait_setup.Backfill(self, self.db, rows)))
         if len(rows) == 1:
             if menu.actions():
                 menu.addSeparator()
@@ -506,6 +515,11 @@ class QueuePage(QWidget):
         menu.exec(where)
         menu.deleteLater()
         self.refresh()
+
+    @staticmethod
+    def show_dialog(dialog):
+        dialog.exec()
+        dialog.deleteLater()
 
     def single_actions(self, menu, row):
         mid = row["id"]

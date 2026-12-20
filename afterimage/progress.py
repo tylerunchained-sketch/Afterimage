@@ -1,9 +1,9 @@
 """Queue estimates from like-for-like observations. Unmeasured later stages stay explicit."""
 from collections import defaultdict
 
-ORDER = ("subtitles", "visual", "visual_review", "audio", "audio_review", "asr")
+ORDER = ("subtitles", "visual", "visual_review", "audio", "audio_review", "asr", "portraits")
 NAMES = {"subtitles": "读取字幕", "visual": "画面首遍", "visual_review": "画面复核",
-         "audio": "听取原声", "audio_review": "声音复核", "asr": "原声听写"}
+         "audio": "听取原声", "audio_review": "声音复核", "asr": "原声听写", "portraits": "建立角色索引"}
 BUSY = ("pending", "running")
 FINISHED = ("done", "missing", "noted")
 

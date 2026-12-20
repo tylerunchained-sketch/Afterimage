@@ -84,7 +84,7 @@ class DesktopTests(FilmCase):
             QTimer.singleShot(0, retry)
             view.customContextMenuRequested.emit(point(2))
             start.assert_not_called()
-        self.assertEqual(actions, ["重试失败项（6）"])
+        self.assertEqual(actions, ["重试失败项（6）", "修改分析预设…", "补建角色索引…"])
         for j in self.db.execute("SELECT * FROM jobs"):
             if j["layer"] == "subtitles":
                 self.assertEqual(j["state"], "done")
@@ -276,6 +276,38 @@ class DesktopTests(FilmCase):
         self.assertEqual(locations.directories(w.db, title), [second / title])
         self.assertEqual(locations.default(w.db), first)
         self.assertTrue(list((second / title).rglob("*.json")))
+
+    def test_import_and_batch_preset_dialog_only_touch_targeted_fields(self):
+        from afterimage import presets
+        w = self.panel()
+        paths = [self.film(f"{ep}.mkv") for ep in (8, 9, 10)]
+        rows, errors = importer.scan(paths)
+        self.assertFalse(errors)
+        dialog = importer.ImportDialog(w.queue, rows)
+        self.assertFalse(dialog.auto_index.isChecked())
+        dialog.auto_index.click()
+        dialog.index_kind.setCurrentIndex(1)
+        with patch.object(importer.portrait_setup, "configured", return_value=True):
+            dialog.accept()
+        self.assertTrue(all(r["portrait_kind"] == "live" for r in rows))
+        for row in rows:
+            row["subs"] = lib.SKIP
+            lib.enqueue(self.db, **row)
+        w.queue.refresh()
+        with patch.object(worker, "start") as start:
+            batch = presets.Presets(w.queue, w.queue.rows[::2])
+            self.assertFalse(batch.apply.isEnabled())
+            batch.visual.setCurrentIndex(batch.visual.findData("storyboard"))
+            self.assertIn("重新排队 画面", batch.listing.item(0).text())
+            self.assertNotIn("声音", batch.listing.item(0).text())
+            batch.mode.setCurrentIndex(batch.mode.findData("deep"))
+            self.assertIn("声音", batch.listing.item(0).text())
+            batch.index.setCurrentIndex(batch.index.findData(""))
+            batch.apply.click()
+            start.assert_not_called()
+        w.queue.refresh()
+        self.assertEqual([(r["mode"], r["visual_type"], r["portrait_kind"]) for r in w.queue.rows],
+                         [("deep", "storyboard", None), ("standard", "general", "live"), ("deep", "storyboard", None)])
 
     def test_import_decisions(self):
         w = self.panel()

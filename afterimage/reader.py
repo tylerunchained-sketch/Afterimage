@@ -66,7 +66,7 @@ def coverage(db, scope):
         edge = scope.limit(row)
         item = {"id": row["id"], "episode": row["ep"], "until": min(row["duration"], edge),
                 "layers": {}, "original": Path(row["path"]).is_file()}
-        for j in db.execute("""SELECT layer,state,version FROM jobs WHERE media=? AND parent IS NULL""",
+        for j in db.execute("""SELECT layer,state,version FROM jobs WHERE media=? AND parent IS NULL AND layer!='portraits'""",
                             (row["id"],)):
             # Don't expose filenames, error messages or counts beyond the requested boundary.
             visible = db.execute("SELECT count(*),max(end) FROM notes WHERE version=? AND end<=?",

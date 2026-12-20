@@ -168,6 +168,41 @@ class ReviewUI(SyntheticLibrary):
         dlg.revoke.click()
         self.assertFalse(user.gallery(self.db, scope))
 
+    def test_backfill_one_visible_episode_refreshes_candidates_without_naming(self):
+        from afterimage import portrait_setup, portrait_view
+        from .test_portrait_queue import detected
+        self.record(self.add(ep=9), "red", "blue")
+        self.record(self.add(ep=10), "black")
+        p = self.page
+        p.through.setText("9")
+        p.confirm()
+
+        def immediate(parent, work, success, finished):
+            result = work()
+            finished()
+            success(result)
+
+        def choose(dlg):
+            self.assertEqual(dlg.choice.count(), 3)
+            self.assertIn("第 9 集", dlg.choice.itemText(1))
+            dlg.choice.setCurrentIndex(1)
+            dlg.kind.setCurrentIndex(dlg.kind.findData("live"))
+            dlg.run.click()
+            self.assertTrue(dlg.updated)
+            self.assertIn("新建 2 张", dlg.notice.text())
+            dlg.run.click()
+            return dlg.result()
+
+        with patch.object(portrait_view, "background", immediate), patch.object(portrait_setup, "background", immediate), \
+                patch.object(portrait_setup, "configured", return_value=True), detected():
+            dlg = portrait_view.PortraitBrowser(p)
+            with patch.object(portrait_setup.Backfill, "exec", choose):
+                dlg.backfill()
+            self.assertEqual(dlg.grid.count(), 2)
+            self.assertEqual({item["episode"] for item in dlg.items}, {9})
+            self.assertFalse(user.gallery(self.db, p.scope))
+            self.assertEqual(self.db.execute("SELECT count(*) FROM portrait_cache").fetchone()[0], 2)
+
     def test_browsing_portraits_only_saves_checked_images_and_returns_to_exact_frame(self):
         from afterimage import portrait_index, portrait_view
         from .test_portraits import Fake, region
@@ -181,7 +216,7 @@ class ReviewUI(SyntheticLibrary):
         self.assertTrue(p.meet.isVisible())
         with patch.object(portrait_view, "background", immediate):
             dlg = portrait_view.PortraitBrowser(p)
-            self.assertIn("index-portraits", dlg.status.text())
+            self.assertIn("补建角色索引", dlg.status.text())
             self.assertFalse(dlg.save.isEnabled())
             dlg.reject()
             portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))

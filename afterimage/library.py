@@ -25,7 +25,7 @@ PERSON_CODE = re.compile(
     + r"(?P<others>(?:[、和与及] *(?:人物|角色)?" + _CODE + r")*)")
 _PAREN_CODE = re.compile(r"[（(]" + PERSON_CODE.pattern + r"[)）]")
 BAD_CLOCK = "模型标注时间越界，请以原片时间为准"
-LABELS = {"subtitles": "字幕", "audio": "声音", "visual": "画面",
+LABELS = {"portraits": "角色索引", "subtitles": "字幕", "audio": "声音", "visual": "画面",
           "standard": "标准", "deep": "深度", "pending": "排队中", "running": "处理中",
           "done": "已完成", "failed": "失败", "missing": "缺失", "blocked": "待选字幕", "deferred": "暂缓",
           "paused": "已暂停", "stopped": "已停止", "idle": "空闲", "noted": "已留疑",
@@ -237,7 +237,9 @@ def _validate(title, ep, mode, track, subs, info):
 
 
 def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard", visual_type="general",
-            save_to=None, managed=False):
+            save_to=None, managed=False, portrait_kind=None):
+    if portrait_kind not in (None, "animation", "live"):
+        raise ValueError("请选择动画或真人角色索引")
     from . import locations
     if visual_type not in VISUAL_TYPES:
         raise ValueError("画面类型可选" + "、".join(LABELS[v] for v in VISUAL_TYPES))
@@ -247,6 +249,8 @@ def enqueue(db, path, title, ep, info, *, track=None, subs=None, mode="standard"
     _validate(title, ep, mode, track, subs, info)
     stat = signature(path)
     info = {**info, "sample_id": sample_id(path), "visual_type": visual_type}
+    if portrait_kind:
+        info["portrait_kind"] = portrait_kind
     with transaction(db):
         row = db.execute("SELECT * FROM media WHERE path=?", (path,)).fetchone()
         if row:
@@ -281,45 +285,89 @@ def _reset(db, row, layers, force):
 
 def edit(db, mid, *, title=None, ep=None, mode=None, track=None, subs=None, visual_type=None, expected=None):
     with transaction(db):
-        row = medium(db, mid)
-        info = json.loads(row["info"])
-        if expected is not None:
-            current = {**row, "subs": json.loads(row["subs"]), "visual_type": info.get("visual_type", "general")}
-            if any(current[k] != v for k, v in expected.items()):
-                raise ValueError("其他窗口或 Agent 已修改此项，本次没有覆盖。请重新打开核对。")
-        new = {**row, **{k: v for k, v in dict(title=title, ep=ep, mode=mode, track=track).items()
-                         if v is not None}}
-        new["title"] = new["title"].strip()
-        if subs is not None:
-            new["subs"] = pack(list(dict.fromkeys(subs)))
-        # Renaming an offline film must not require any of its old sidecars.
-        selected = json.loads(new["subs"])
-        _validate(new["title"], new["ep"], new["mode"], new["track"],
-                  selected if subs is not None or selected == ASR else [], info)
-        layers = set()
-        if visual_type is not None and visual_type != info.get("visual_type", "general"):
-            if visual_type not in VISUAL_TYPES:
-                raise ValueError("画面类型可选" + "、".join(LABELS[v] for v in VISUAL_TYPES))
-            info["visual_type"] = visual_type
-            new["info"] = pack(info)
-            layers.add("visual")
-        if row["mode"] != new["mode"]:
-            layers.update(("visual", "audio"))
-        if row["track"] != new["track"]:
-            layers.add("audio")
-        if row["subs"] != new["subs"] or new["subs"] == pack(ASR) and "audio" in layers:
-            layers.add("subtitles")
-        db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs, info=:info
-                      WHERE id=:id""", new)
-        _reset(db, new, layers, False)
-        from . import locations
-        if locations.token(db, mid):
-            if new["title"] != row["title"] and not db.execute(
-                    "SELECT 1 FROM runs WHERE media=? UNION ALL SELECT 1 FROM control WHERE name GLOB ?",
-                    (mid, f"document/{mid}/*")).fetchone():
-                locations.assign(db, mid, new["title"], locations.path_for(db, mid).parent)
-            elif (new["title"], new["ep"], new["mode"]) != (row["title"], row["ep"], row["mode"]):
-                locations.publish(db, mid)
+        _edit(db, mid, title, ep, mode, track, subs, visual_type, expected)
+
+
+def _edit(db, mid, title=None, ep=None, mode=None, track=None, subs=None, visual_type=None, expected=None):
+    row = medium(db, mid)
+    info = json.loads(row["info"])
+    if expected is not None:
+        current = {**row, "subs": json.loads(row["subs"]), "visual_type": info.get("visual_type", "general")}
+        if any(current[k] != v for k, v in expected.items()):
+            raise ValueError("其他窗口或 Agent 已修改此项，本次没有覆盖。请重新打开核对。")
+    new = {**row, **{k: v for k, v in dict(title=title, ep=ep, mode=mode, track=track).items()
+                     if v is not None}}
+    new["title"] = new["title"].strip()
+    if subs is not None:
+        new["subs"] = pack(list(dict.fromkeys(subs)))
+    # Renaming an offline film must not require any of its old sidecars.
+    selected = json.loads(new["subs"])
+    _validate(new["title"], new["ep"], new["mode"], new["track"],
+              selected if subs is not None or selected == ASR else [], info)
+    layers = set()
+    if visual_type is not None and visual_type != info.get("visual_type", "general"):
+        if visual_type not in VISUAL_TYPES:
+            raise ValueError("画面类型可选" + "、".join(LABELS[v] for v in VISUAL_TYPES))
+        info["visual_type"] = visual_type
+        new["info"] = pack(info)
+        layers.add("visual")
+    if row["mode"] != new["mode"]:
+        layers.update(("visual", "audio"))
+    if row["track"] != new["track"]:
+        layers.add("audio")
+    if row["subs"] != new["subs"] or new["subs"] == pack(ASR) and "audio" in layers:
+        layers.add("subtitles")
+    db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs, info=:info
+                  WHERE id=:id""", new)
+    _reset(db, new, layers, False)
+    from . import locations
+    if locations.token(db, mid):
+        if new["title"] != row["title"] and not db.execute(
+                "SELECT 1 FROM runs WHERE media=? UNION ALL SELECT 1 FROM control WHERE name GLOB ?",
+                (mid, f"document/{mid}/*")).fetchone():
+            locations.assign(db, mid, new["title"], locations.path_for(db, mid).parent)
+        elif (new["title"], new["ep"], new["mode"]) != (row["title"], row["ep"], row["mode"]):
+            locations.publish(db, mid)
+
+
+def _portrait_job(db, mid, kind, *, changed=False):
+    job = db.execute("SELECT id,state FROM jobs WHERE media=? AND layer='portraits'", (mid,)).fetchone()
+    if job:
+        if changed or job["state"] in ("failed", "done", "missing"):
+            db.execute("""UPDATE jobs SET state=?,reason=?,revision=revision+1,error='',done=0,cursor=0,elapsed=0
+                          WHERE id=?""", ("pending" if kind else "missing", kind, job["id"]))
+    elif kind:
+        db.execute("""INSERT INTO jobs(id,media,layer,state,reason)
+                      VALUES(?,?,'portraits','pending',?)""", (next_id(db, "jobs"), mid, kind))
+
+
+def apply_presets(db, rows, *, mode=None, visual_type=None, portrait_kind=None):
+    """Apply only explicit changes to the original selection, in one existing writer transaction."""
+    if portrait_kind not in (None, "", "animation", "live"):
+        raise ValueError("请选择动画或真人角色索引")
+    with transaction(db):
+        for row in rows:
+            mid = row["id"]
+            current = medium(db, mid)
+            info = json.loads(current["info"])
+            if (current["pos"] is None or any(current[k] != row[k] for k in ("title", "ep", "mode", "track"))
+                    or info.get("visual_type", "general") != row["visual_type"]
+                    or info.get("portrait_kind") != row["portrait_kind"]
+                    or (json.loads(current["subs"]) == ASR) != row["asr"]):
+                raise ValueError("选中的条目已经变化，请刷新后重新选择。本批未修改。")
+            if mode is not None or visual_type is not None:
+                _edit(db, mid, mode=mode, visual_type=visual_type)
+            if portrait_kind is None or (portrait_kind or None) == row["portrait_kind"]:
+                continue
+            info = json.loads(medium(db, mid)["info"])
+            if portrait_kind:
+                info["portrait_kind"] = portrait_kind
+            else:
+                info.pop("portrait_kind", None)
+            db.execute("UPDATE media SET info=? WHERE id=?", (pack(info), mid))
+            if not portrait_kind or db.execute("""SELECT 1 FROM runs r JOIN frames f USING(version)
+                    WHERE r.media=? AND r.layer='visual' LIMIT 1""", (mid,)).fetchone():
+                _portrait_job(db, mid, portrait_kind, changed=True)
 
 
 def _restore_position(db, mid):
@@ -441,7 +489,7 @@ def next_task(db, deferred=()):
           AND (j.parent IS NULL OR EXISTS(SELECT 1 FROM jobs p WHERE p.media=m.id AND p.version=j.parent))
         ORDER BY m.urgent DESC, CASE WHEN m.urgent THEN m.pos ELSE 0 END,
             CASE WHEN j.layer='subtitles' AND m.subs='["@asr"]' THEN 3
-                 WHEN j.layer='subtitles' THEN 0 WHEN j.layer='visual' THEN 1 ELSE 2 END,
+                 WHEN j.layer='subtitles' THEN 0 WHEN j.layer='visual' THEN 1 WHEN j.layer='portraits' THEN 4 ELSE 2 END,
             m.pos,j.id LIMIT 1""", (pack(deferred),)).fetchone()
 
 
@@ -495,6 +543,13 @@ def record(db, item, n, start, end, brief, body, elapsed=0, frames=(), review=No
     db.executemany("INSERT INTO frames VALUES(?,?,?,?)", ((version, n, t, f) for t, f in frames))
     db.execute("UPDATE jobs SET done=done+1,cursor=max(cursor,?),elapsed=elapsed+? WHERE id=?",
                (end, elapsed, item["job"]))
+    # The first committed sample schedules a pass. Later reviews and reruns
+    # reopen it without altering any evidence job or duplicating a request.
+    if frames and item["layer"] == "visual":
+        kind = db.execute("SELECT json_extract(info,'$.portrait_kind') FROM media WHERE id=?",
+                          (item["id"],)).fetchone()[0]
+        if kind:
+            _portrait_job(db, item["id"], kind)
     if review:
         db.execute("""INSERT INTO jobs(id,media,layer,parent,lo,hi,reason,state,cursor)
                       VALUES(?,?,?,?,?,?,?,'pending',?)""",
@@ -505,7 +560,7 @@ def finish(db, item, state, error=""):
     with transaction(db):
         if not active(db, item):
             state = "pending"
-        if state == "done":
+        if state == "done" and item["layer"] != "portraits":
             db.execute("UPDATE runs SET complete=1 WHERE version=?", (item["version"],))
             from . import locations
             locations.publish(db, item["id"], item["version"])

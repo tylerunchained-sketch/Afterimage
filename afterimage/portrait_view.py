@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 from . import annotations as user
 from . import library as lib
-from . import portraits
+from . import portrait_setup, portraits
 from .characters import Frame, confirm_exclusion, tagged, visibility_field
 from .ui import background, box, button, combo, error, label, panel
 
@@ -106,7 +106,8 @@ class PortraitBrowser(QDialog):
         self.reject_one.setToolTip("将当前金圈列入待排除，和勾选的参考一起保存。再点一次取消。")
         self.note = label("点击大图可调整金圈并勾选。没把握就留空，换页前请先保存。", "small", True)
         filters = box(self.gallery, self.method, self.cue, self.words, self.go)
-        left = panel(box(label("候选画面", "h2"), None, self.back, self.next), self.grid, self.status, margin=12)
+        self.build = button("补建角色索引…", self.backfill)
+        left = panel(box(label("候选画面", "h2"), self.build, None, self.back, self.next), self.grid, self.status, margin=12)
         right = panel(box(label("核对位置", "h2"), None, self.reject_one, self.open), self.photo, self.caption,
                       box(label("角色名"), self.name, self.save, self.exclude, gap=6),
                       box(label("名字最早可见"), self.visible_from, None), self.note, margin=12, gap=8)
@@ -118,6 +119,29 @@ class PortraitBrowser(QDialog):
         self.setLayout(layout)
         self.resize(QSize(1080, 670).boundedTo(self.screen().availableSize()))
         self.search()
+
+    def backfill(self):
+        if not self.go.isEnabled() or self.page.scope != self.scope:
+            return
+        try:
+            filters = self.page.time_filters()
+            mid, episodes = filters.pop("mid"), filters.pop("episodes")
+            rows = [r for r in self.page.db.execute(
+                "SELECT id,title,ep FROM media WHERE title=? AND ep<=? ORDER BY ep,id",
+                (self.scope.title, self.scope.episode))
+                    if (mid is None or r["id"] == mid) and (not episodes or r["ep"] in episodes)]
+            if not rows:
+                return error(self, "当前范围内没有可选影片。")
+            dlg = portrait_setup.Backfill(self, self.page.db, rows, scope=self.scope, filters=filters)
+            dlg.exec()
+            if dlg.updated and self.page.scope == self.scope:
+                if self.checked() or self.pending():
+                    self.status.setText("索引已更新。请先保存当前勾选，再点查找刷新。")
+                else:
+                    self.search()
+            dlg.deleteLater()
+        except Exception as exc:
+            error(self, exc)
 
     def mode(self):
         name = self.gallery.currentData()
@@ -196,9 +220,9 @@ class PortraitBrowser(QDialog):
         if not result["frames"]:
             text = "所选范围内没有可用取样图。"
         elif result["damaged"]:
-            text += "。有索引损坏，请让本地 Agent 按原有身体、运动等选项重跑 index-portraits 修复。"
+            text += "。请点「补建角色索引」修复头部索引。身体和运动索引可按原选项运行 index-portraits 修复。"
         elif not result["indexed"]:
-            text = "还没有外观索引。请让本地 Agent 为这部作品运行 index-portraits。手动标角色仍可用。"
+            text = "还没有外观索引。点上方「补建角色索引」即可用已有取样图建立。也可手动标角色。"
         elif result.get("references") == 0:
             text = "没有可用参考。请在清晰的头部内标记，并检查参考图是否已建立索引。"
         elif not self.items:

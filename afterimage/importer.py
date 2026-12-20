@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QLineEdit,
                                QListWidget, QListWidgetItem, QSpinBox, QVBoxLayout)
 
-from . import library as lib, locations, media
+from . import library as lib, locations, media, portrait_setup
 from .ui import box, button, cell, combo, error, label, panel, table
 
 
@@ -167,9 +167,28 @@ class ImportDialog(QDialog):
         layout.addLayout(box(self.list, editor, gap=16), 1)
         layout.addLayout(box(self.notice, None, self.batch, button("取消", self.reject),
                              button("保存" if self.editing else "加入队列", self.accept, "primary")))
+        if not self.editing:
+            self.auto_index = QCheckBox("自动建立角色识别索引")
+            self.auto_index.setToolTip("对本批新增条目生效。仅处理已保存的取样图，不等待确认姓名。")
+            self.index_kind = combo(portrait_setup.kinds())
+            self.index_kind.setEnabled(False)
+            self.auto_index.toggled.connect(self.index_kind.setEnabled)
+            self.auto_index.toggled.connect(self.suggest_kind)
+            self.index_setup = button("角色索引设置…", lambda: portrait_setup.Settings(
+                self, self.index_kind.currentData()).exec(), "link")
+            self.index_setup.setEnabled(False)
+            self.auto_index.toggled.connect(self.index_setup.setEnabled)
+            layout.insertLayout(1, box(self.auto_index, self.index_kind, self.index_setup, None,
+                                       label("本批新增条目 · 姓名稍后确认", "small"), gap=7))
         self.list.setCurrentCell(0, 0)
         if extra_subs:
             self.add_subs(extra_subs)
+
+    def suggest_kind(self, enabled):
+        if enabled:
+            self.save_current()
+            if all(r.get("visual_type") in ("live", "live_storyboard") for r in self.rows):
+                self.index_kind.setCurrentIndex(self.index_kind.findData("live"))
 
     def show_root(self):
         keys = locations.existing(self.db, self.title.text().strip())
@@ -342,4 +361,10 @@ class ImportDialog(QDialog):
                 self.list.setCurrentCell(i, 0)
                 error(self, "请填写作品名")
                 return
+        if not self.editing and self.auto_index.isChecked():
+            kind = self.index_kind.currentData()
+            if not portrait_setup.configured(self, kind):
+                return
+            for row in self.rows:
+                row["portrait_kind"] = kind
         super().accept()
