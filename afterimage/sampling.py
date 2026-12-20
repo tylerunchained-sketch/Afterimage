@@ -39,11 +39,41 @@ class Sample:
     delta: float
     cut: bool = False
     original: av.VideoFrame | None = None
+    sar: float = 1.
 
 
-def jpeg(frame, width=None):
+def _hdr(frame):
+    # BT.2020 primaries with PQ or HLG transfer. Do not infer HDR from bit depth.
+    return frame.color_primaries == 9 and frame.color_trc in (16, 18)
+
+
+def _srgb(frame, cache):
+    # A graph belongs to the current decoder pass. Reuse its colour transform between samples.
+    key = (frame.width, frame.height, frame.format.name, frame.color_trc, frame.colorspace, frame.color_range)
+    if key not in cache:
+        graph = av.filter.Graph()
+        graph.threads = 2
+        source = graph.add_buffer(template=frame)
+        convert = graph.add("scale", "out_transfer=iec61966-2-1:out_primaries=bt709")
+        graph.link_nodes(source, convert, graph.add("format", "rgb24"), graph.add("buffersink"))
+        graph.configure()
+        cache[key] = graph
+    graph = cache[key]
+    graph.push(frame)
+    return graph.pull()
+
+
+def jpeg(frame, width=None, *, sar=1., display=None):
+    # Correct non-square pixels when creating a JPEG, including on-demand full-resolution stills.
     w = min(width or frame.width, frame.width)
-    h = max(2, round(w * frame.height / frame.width))
+    if not math.isfinite(sar) or sar <= 0:
+        sar = 1.
+    h = max(2, round(w * frame.height / frame.width / sar))
+    # A corrupt aspect ratio must never ask the decoder to allocate an enormous buffer.
+    if h > (limit := max(w, frame.height)):
+        w, h = max(2, round(w * limit / h)), limit
+    if display is not None and _hdr(frame):
+        frame = _srgb(frame.reformat(width=w, height=h), display)
     out = io.BytesIO()
     frame.reformat(width=w, height=h, format="rgb24").to_image().save(out, "JPEG", quality=90 if width else 97)
     return out.getvalue()
@@ -92,6 +122,8 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
     stride = min(.18, span / count / 5)
     with av.open(path) as movie:
         stream = movie.streams[info["video"]]
+        display = cfg.get("display", False)
+        sar = float(stream.sample_aspect_ratio or 1) if display else 1.
         stream.codec_context.thread_type = "AUTO"
         stream.codec_context.thread_count = 6
         base = _seek(movie, start)
@@ -141,8 +173,8 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
                                  and frame.width >= frame.height) else None
             if frame.width > width:
                 frame = frame.reformat(width=width, height=max(2, round(frame.height * width / frame.width)),
-                                       format="yuv420p")
-            buf.append(Sample(t, frame, delta, cut, original))
+                                       format="yuv420p10le" if display and _hdr(frame) else "yuv420p")
+            buf.append(Sample(t, frame, delta, cut, original, sar))
         if not buf:
             raise ValueError("所选时间内未读到带时间的画面")
         if stop - last > max(2., span * .6):
@@ -167,7 +199,7 @@ def original_frame(path, info, at):
             found = t, frame
         if found is None:
             raise ValueError("此时还没有可见画面")
-        return found[0], jpeg(found[1])
+        return found[0], jpeg(found[1], sar=float(stream.sample_aspect_ratio or 1), display={})
 
 
 def wav(samples, rate):

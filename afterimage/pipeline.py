@@ -97,6 +97,7 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
 def windows(item, kind, params, check, start, stop, boundaries=()):
     if kind == "visual":
         info = json.loads(item["info"])
+        display = {} if params.get("display") else None
         for a, b, chosen, cuts in sampling.visual_windows(
                 item["path"], info, params, check, boundaries, start=start, stop=stop):
             # Keep all the selected frames, splitting full-HD reviews into balanced requests.
@@ -107,14 +108,16 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
                 groups = min(len(chosen), 1 + (pixels - 1) // (3 * 1920 * 1080))
             for i in range(groups):
                 lo, hi = i * len(chosen) // groups, (i + 1) * len(chosen) // groups
-                images = [(s.time, sampling.jpeg(s.frame, None if params.get("per_shot") else params["width"]))
+                width = None if params.get("per_shot") else params["width"]
+                images = [(s.time, sampling.jpeg(s.frame, width, sar=s.sar, display=display))
                           for s in chosen[lo:hi]]
                 facts = {"cuts": cuts}
                 if params.get("changes") and (changes := sampling.local_changes(chosen, cuts)):
                     facts["changes"] = changes
                 if detail and not lo:
                     frame = chosen[0].original
-                    images[0] = chosen[0].time, sampling.jpeg(frame, 1920 if frame.width > 1920 else None)
+                    images[0] = chosen[0].time, sampling.jpeg(frame, 1920 if frame.width > 1920 else None,
+                                                              sar=chosen[0].sar, display=display)
                     facts["detail_at"] = chosen[0].time
                 yield (a if not lo else chosen[lo].time, b if hi == len(chosen) else chosen[hi].time,
                        images, facts)
@@ -218,6 +221,8 @@ def process(db, home, item, engine, check):
     visual_type = "general"
     if kind == "visual":
         visual_type = json.loads(item["info"]).get("visual_type", "general")
+        if not prior or prior.get("sampling", {}).get("display"):
+            params["display"] = True
         if prior and "visual_type" not in prior:
             # An interrupted 0.2.0 run continues with its exact prompt and sampling.
             visual_type = "legacy"
@@ -297,7 +302,7 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
     spec = resolve(models.settings(home), kind)
     params = sampling.profile(mode, kind)
     if kind == "visual":
-        params.update(detail=True, changes=True)
+        params.update(detail=True, changes=True, display=True)
     observations = []
     with exclusive(home, "engine"):
         engine = models.Engine(Meter(gpu))

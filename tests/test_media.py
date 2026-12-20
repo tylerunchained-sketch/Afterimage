@@ -1,13 +1,54 @@
 import io
 import wave
-import numpy as np
 
-from afterimage import library as lib, media
+import av
+import numpy as np
+from PIL import Image
+
+from afterimage import library as lib, media, pipeline
 from afterimage import sampling as samp
 from .support import FilmCase
 
 
 class MediaTests(FilmCase):
+    def test_non_square_pixels_are_corrected_in_new_runs_and_original_stills(self):
+        path = self.root / "四比三.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=720x480:rate=6:duration=1",
+                     "-vf", "setsar=8/9", "-c:v", "ffv1", path)
+        info = media.inspect(path)
+        item = {"path": path, "info": lib.pack(info)}
+        for mode, display, size in (("standard", True, (704, 528)), ("deep", True, (720, 540)),
+                                    ("standard", False, (704, 469))):
+            cfg = samp.profile(mode, "visual")
+            if display:
+                cfg["display"] = True
+            (a, b, images, _), = pipeline.windows(item, "visual", cfg, lambda: None, 0, 1)
+            self.assertEqual((a, b), (0, 1))
+            for _, data in images:
+                with Image.open(io.BytesIO(data)) as im:
+                    self.assertEqual(im.size, size)
+        with Image.open(io.BytesIO(samp.original_frame(path, info, 0)[1])) as im:
+            self.assertEqual(im.size, (720, 540))
+
+    def test_display_transform_is_tagged_cached_and_bounded(self):
+        gradient = np.tile(np.arange(160, dtype=np.uint8), (90, 1))
+        frame = av.VideoFrame.from_ndarray(gradient, format="gray").reformat(format="yuv420p10le")
+        frame.color_primaries = 9
+        frame.colorspace = 9
+        cache = {}
+        for trc in (1, 16, 18):
+            frame.color_trc = trc
+            before = samp.jpeg(frame, 96)
+            still = samp.jpeg(frame, 96, display=cache)
+            self.assertEqual(still == before, trc == 1)
+            self.assertEqual(still, samp.jpeg(frame, 96, display=cache))
+        self.assertEqual(len(cache), 2)
+        frame.color_primaries = 1
+        self.assertEqual(samp.jpeg(frame, display=cache), samp.jpeg(frame))
+        for sar in (1e-7, float("nan"), 0):
+            with Image.open(io.BytesIO(samp.jpeg(frame, sar=sar))) as im:
+                self.assertLessEqual(max(im.size), 160)
+
     def test_titles(self):
         for name, expect in (("海岸.S01E04.1080p.mkv", ("海岸 S01", 4)),
                              ("[组名] 海岸 [03][x265].mkv", ("海岸", 3)),
