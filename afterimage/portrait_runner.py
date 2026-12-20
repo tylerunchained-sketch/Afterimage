@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import subprocess as sp
 import sys
 import tempfile
 import time
@@ -29,6 +30,43 @@ def settings(kind):
     return cfg
 
 
+def interpreters(cfg):
+    """The active path also works with settings from before per-device paths."""
+    paths = {d: cfg[f"python_{d}"] for d in ("cpu", "cuda") if cfg.get(f"python_{d}")}
+    if cfg.get("device") in ("cpu", "cuda") and cfg.get("python"):
+        paths[cfg["device"]] = cfg["python"]
+    return paths
+
+
+def _root():
+    return Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+
+
+def probe(kind, device, python):
+    """Return a short actionable problem or an empty string. Never load weights."""
+    path = Path(python)
+    if not path.is_absolute() or not path.is_file() or (os.name == "nt" and path.name.lower() != "python.exe"):
+        return f"请选择 {device.upper()} 对应的独立环境 python.exe。"
+    script = _root() / "afterimage" / "portrait_probe.py"
+    if not script.is_file():
+        return "缺少环境检查程序。请完整解压 Afterimage，保留 afterimage 目录。"
+    try:
+        result = sp.run([str(path), "-I", "-B", str(script), kind, device], cwd=script.parent,
+                        creationflags=runtime.HIDDEN, stdin=sp.DEVNULL, capture_output=True,
+                        timeout=20, check=True)
+        # Native libraries may write diagnostic lines before the final JSON reply.
+        problem = json.loads(result.stdout.splitlines()[-1])
+        if isinstance(problem, str):
+            return problem
+    except sp.TimeoutExpired:
+        return "检查超时。请检查独立环境，或点「重新检查」再试。"
+    except OSError as exc:
+        return f"无法启动所选 Python。请检查路径和权限。{exc}"
+    except (sp.CalledProcessError, ValueError, IndexError):
+        pass
+    return "独立 Python 检查失败。请检查解释器、依赖和运行权限，或更换环境。"
+
+
 def validate(kind, cfg):
     if kind not in KINDS or cfg.get("device") not in (("cpu",) if kind == "live" else ("cpu", "cuda")):
         raise ValueError(HELP)
@@ -42,6 +80,7 @@ def validate(kind, cfg):
 
 def save(kind, cfg):
     validate(kind, cfg)
+    cfg = {**cfg, "python_" + cfg["device"]: cfg["python"]}
     SETTINGS.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=SETTINGS, delete=False, mode="w", encoding="utf8") as f:
         f.write(lib.pack(cfg))
@@ -66,7 +105,7 @@ def _serve():
 
 def _launch(kind, cfg):
     validate(kind, cfg)
-    root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+    root = _root()
     if not (root / "afterimage" / "portrait_runner.py").is_file():
         raise ValueError("请完整解压 Afterimage，保留随附的 afterimage 源码目录。")
     code = ("import sys; sys.path.insert(0,sys.argv.pop(1)); "

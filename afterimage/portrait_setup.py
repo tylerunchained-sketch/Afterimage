@@ -24,6 +24,10 @@ class Settings(QDialog):
             cfg = runner.settings(kind)
         except (ValueError, OSError):
             cfg = {}
+        self.remembered = runner.interpreters(cfg)
+        self.drafts = self.remembered.copy()
+        self.generation = 0
+        self.verified = None
         form = QFormLayout()
         self.paths = {}
         for key, name in (("python", "独立 Python"), ("detector", "检测模型"), ("encoder", "特征模型")):
@@ -31,26 +35,88 @@ class Settings(QDialog):
             form.addRow(name, box(field, button("选择…", lambda checked=False, k=key: self.pick(k))))
         self.device = combo([("CPU", "cpu")] + ([("CUDA", "cuda")] if kind == "animation" else []))
         self.device.setCurrentIndex(max(0, self.device.findData(cfg.get("device"))))
-        form.addRow("运行设备", self.device)
+        self.active = self.device.currentData()
+        self.check_button = button("重新检查", self.check_environment)
+        self.save_button = button("保存", self.accept, "primary")
+        self.notice = label("", "muted", True)
+        form.insertRow(0, "运行设备", box(self.device, self.check_button, None))
+        form.insertRow(2, "", self.notice)
+        self.device.currentIndexChanged.connect(self.switch_device)
+        self.paths["python"].textChanged.connect(self.invalidate)
+        self.paths["python"].returnPressed.connect(self.check_environment)
         pair = "DeepGHS 动画头部检测和 AAR-AnimeReID" if kind == "animation" else "YuNet 和 SFace"
         self.setLayout(box(label(f"选择本机可信的 python.exe 和 {pair} 两个 ONNX 文件。", wrap=True),
                            form, label("只在本机运行。环境需装 NumPy、Pillow、OpenCV，动画另需 ONNX Runtime。"
                                        "可请本地 Agent 按 docs/characters.md 准备。保存后本机各资料库共用此设置。",
                                        "muted", True),
-                           box(None, button("取消", self.reject), button("保存", self.accept, "primary")),
+                           box(None, button("取消", self.reject), self.save_button),
                            vertical=True))
         self.layout().setContentsMargins(22, 20, 22, 20)
+
+        self.check_environment()
+
+    def invalidate(self):
+        self.generation += 1
+        self.verified = None
+        self.save_button.setEnabled(False)
+        self.check_button.setEnabled(True)
+        self.notice.setText("路径已更改。请按回车或点「重新检查」。")
+
+    def switch_device(self):
+        field = self.paths["python"]
+        previous = field.text().strip()
+        self.drafts[self.active] = previous
+        self.active = self.device.currentData()
+        # An environment may support both devices. Try it only when there is
+        # no remembered path for this device, and require a fresh check.
+        field.setText(self.drafts.get(self.active, previous))
+        self.check_environment()
+
+    def check_environment(self):
+        self.invalidate()
+        generation = self.generation
+        kind, device = self.kind, self.active
+        path = self.paths["python"].text().strip()
+        if not path:
+            self.notice.setText(f"请选择 {device.upper()} 对应的独立环境 python.exe。")
+            return
+        self.check_button.setEnabled(False)
+        self.notice.setText(f"正在检查 {device.upper()} 环境…")
+
+        def complete(problem):
+            if generation != self.generation:
+                return
+            self.check_button.setEnabled(True)
+            if problem:
+                self.notice.setText(problem)
+                return
+            self.verified = (device, path)
+            self.remembered[device] = path
+            self.notice.setText(f"{device.upper()} 环境检查通过。保存后会记住此设备的 Python 路径。")
+            self.save_button.setEnabled(True)
+
+        background(self, lambda: runner.probe(kind, device, path), complete)
+
+    def done(self, result):
+        self.generation += 1
+        super().done(result)
 
     def pick(self, key):
         file = QFileDialog.getOpenFileName(self, "选择文件", self.paths[key].text(),
                                            "Python (python.exe)" if key == "python" else "ONNX (*.onnx)")[0]
         if file:
             self.paths[key].setText(file)
+            if key == "python":
+                self.check_environment()
 
     def accept(self):
+        if self.verified != (self.active, self.paths["python"].text().strip()):
+            self.check_environment()
+            return
+        cfg = {k: v.text().strip() for k, v in self.paths.items()}
+        cfg.update({f"python_{key}": value for key, value in self.remembered.items()})
         try:
-            runner.save(self.kind, dict(device=self.device.currentData(),
-                                        **{k: v.text().strip() for k, v in self.paths.items()}))
+            runner.save(self.kind, {**cfg, "device": self.active})
         except Exception as exc:
             return error(self, exc)
         super().accept()
