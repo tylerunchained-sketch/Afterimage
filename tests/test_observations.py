@@ -1,12 +1,21 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from afterimage import cinema, library as lib, pipeline, reader, sampling
+from afterimage import cinema, library as lib, pipeline, reader, recheck, sampling
 from afterimage.observations import UNCERTAIN, visual_text
 from .support import FilmCase
 
 
 class ObservationTests(FilmCase):
+    def test_recheck_between_two_shot_rows_does_not_hide_the_second(self):
+        question = "图2＋男子手中是什么？\n图3｜有无文字？\n图4：是否转身"
+        last = "图5-6｜人脸逐渐隐去，城市夜景变清晰。"
+        for gap in ("\n", "\n\n"):
+            raw = "图1-4｜男子在左。\n需复核：" + question + gap + last
+            self.assertEqual(visual_text(raw), ("图1-4｜男子在左。\n" + last, False))
+            self.assertEqual([q for q, _ in recheck.questions(raw)], [question])
+        self.assertNotIn("标语", visual_text("需复核：图1的字\n图2｜是否出现标语")[0])
+
     def test_discard_short_and_grouped_person_codes_without_linking_shots(self):
         raw = ("左侧男子（男A）戴帽。女子B转向男A。\n"
                "两名白衣人（人物C、D）站在桌边。人物A、C、D向左。\n"

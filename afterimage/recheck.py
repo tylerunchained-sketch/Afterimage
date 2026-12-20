@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from itertools import pairwise
 
+from .observations import shot_after_question
+
 _HEADER = re.compile(r"(?<![无不])需复核[」】* \t]*[：:]?[ \t*]*\n?")
 _NEGATED = re.compile(r"(?:没有|并无|无|未发现|不|不存在|未见|未出现)(?:任何|其他|特别|明显|重要|额外|的|再|进一步|[ \t])*\Z")
 _STOP = re.compile(r"\n\s*[#*「【-]*\s*(?:画面|标签)")
@@ -38,6 +40,8 @@ def questions(raw):
         text = _STOP.split(raw[header.end():end].strip(), maxsplit=1)[0].strip()
         lines = []
         for line in text.split("\n\n")[0].splitlines():
+            if lines and shot_after_question(line):
+                break
             if lines and _HEADING.match(line) and not (_HEADING.match(lines[0]) and _QUESTION.search(line)):
                 break
             lines.append(line)
