@@ -36,6 +36,45 @@ class DesktopTests(FilmCase):
                 self.fail("desktop condition timed out")
             time.sleep(.03)
 
+    def test_first_launch_guide_is_optional_and_repeatable(self):
+        w = self.panel()
+        with patch("afterimage.welcome.shutil.which", return_value=None):
+            w.show_guide(automatic=True)
+        guide = w.guide
+        self.assertTrue(guide.isVisible())
+        self.assertFalse(guide.isModal())
+        self.assertIn("ffprobe", guide.note.text())
+        guide.forward.click()
+        self.assertIn("声音", guide.note.text())
+        guide.back.click()
+        self.assertEqual(guide.step, 0)
+        guide.reject()
+        w.show_guide(automatic=True)
+        self.assertFalse(guide.isVisible())
+        w.show_guide()
+        guide.forward.click()
+        guide.jump.click()
+        self.assertEqual(w.stack.currentIndex(), 2)
+        w.show_guide()
+        guide.forward.click()
+        guide.forward.click()
+        self.assertIn("3@12:30", guide.intro.text())
+        with patch.object(w, "agent_guide") as agent:
+            guide.forward.click()
+            agent.assert_called_once()
+        self.assertFalse(worker.status(w.db)["worker"])
+        self.assertEqual(worker.status(w.db)["intent"], "idle")
+        self.assertFalse((self.home / "models.json").exists())
+
+    def test_existing_library_does_not_get_automatic_guide(self):
+        self.add(self.film())
+        w = self.panel()
+        w.show_guide(automatic=True)
+        self.assertIsNone(w.guide)
+        w.show_guide()
+        self.assertTrue(w.guide.isVisible())
+        w.guide.reject()
+
     def test_select_default_and_move_library(self):
         w = self.panel()
         first, second = self.root / "保存", self.root / "迁往"

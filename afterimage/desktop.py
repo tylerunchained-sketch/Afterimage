@@ -1,6 +1,7 @@
 """Windows panel. Closing the panel does not implicitly destroy an active queue."""
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .preferences import ModelPage
 from .queue_page import QueuePage
 from .ui import app_style, box, button, error, icon, label
 from .viewer import LibraryPage
+from .welcome import Welcome
 
 
 class Window(QMainWindow):
@@ -56,6 +58,8 @@ class Window(QMainWindow):
         self.hint.setToolTip("处理会自动完成。选择本次观看范围后，可查看仍有疑问的片段。")
         nav.addWidget(self.hint)
         self.last_completed = None
+        self.guide = None
+        nav.addWidget(button("   入门指南", self.show_guide))
         nav.addWidget(button("   接入 Agent", self.agent_guide))
         self.state = label("本地处理", "small")
         self.state.setContentsMargins(12, 7, 0, 7)
@@ -194,10 +198,24 @@ class Window(QMainWindow):
     def clear_message(self):
         self.banner.hide()
 
+    def show_guide(self, *, automatic=False):
+        if automatic and (lib.get(self.db, "welcome_seen") or
+                          self.db.execute("SELECT 1 FROM media LIMIT 1").fetchone()):
+            return
+        if self.guide is None:
+            self.guide = Welcome(self)
+        if not self.guide.isVisible():
+            self.guide.show_step(0)
+            self.guide.show()
+            lib.put(self.db, "welcome_seen", "1")
+        self.guide.raise_()
+        self.guide.activateWindow()
+
     def agent_guide(self):
-        root = Path(__file__).resolve().parent.parent
+        frozen = getattr(sys, "frozen", False)
+        root = Path(sys.executable).parent if frozen else Path(__file__).resolve().parent.parent
         skill = root / "skills" / "afterimage" / "SKILL.md"
-        launcher = root / "Afterimage.cmd"
+        launcher = root / ("Afterimage-CLI.exe" if frozen else "Afterimage.cmd")
         dialog = QDialog(self)
         dialog.setWindowTitle("接入本地 Agent")
         dialog.resize(590, 360)
@@ -302,7 +320,6 @@ class Window(QMainWindow):
 
 
 def launch(home):
-    import sys
     app = QApplication.instance() or QApplication([])
     app_style(app)
     try:
@@ -314,6 +331,7 @@ def launch(home):
     sys.excepthook = lambda kind, exc, trace: error(window, exc)
     try:
         window.show()
+        window.show_guide(automatic=True)
         app.exec()
     finally:
         sys.excepthook = old_hook

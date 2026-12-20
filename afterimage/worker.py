@@ -40,8 +40,11 @@ def start(db, *, foreground=False):
         flags = HIDDEN | (sp.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         env = dict(os.environ, AFTERIMAGE_HOME=str(home))
         try:
-            child = sp.Popen([sys.executable, "-m", "afterimage", "_worker"], env=env,
-                             cwd=Path(__file__).resolve().parent.parent, creationflags=flags,
+            frozen = getattr(sys, "frozen", False)
+            launcher = [sys.executable] if frozen else [sys.executable, "-m", "afterimage"]
+            cwd = Path(sys.executable).parent if frozen else Path(__file__).resolve().parent.parent
+            child = sp.Popen([*launcher, "_worker"], env=env,
+                             cwd=cwd, creationflags=flags,
                              stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
                              start_new_session=os.name != "nt")
             # Reap the process while a panel stays open, without tying its lifetime to the panel.

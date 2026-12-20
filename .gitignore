@@ -40,6 +40,7 @@ build/
 *.jpg
 *.jpeg
 *.png
+!/docs/progress.png
 *.webp
 *.jsonl
 *.safetensors

@@ -5,7 +5,7 @@ description: 操作 Afterimage 本地影视资料库和预处理队列。讨论�
 
 # Afterimage
 
-从项目根目录调用 `./Afterimage.cmd`，或用已安装该包的 `python -m afterimage`。可从任意工作目录用启动器的绝对路径。若此 Skill 单独复制到别处，从用户指定的安装目录、PATH 或现有项目定位启动器。全局选项 `--home <目录>` 写在子命令前。输出是 UTF-8 JSON。读资料不用打开桌面或加载模型。
+从项目根目录调用 `./Afterimage.cmd`。Windows 解压版可直接调用同目录的 `Afterimage-CLI.exe`，示例参数通用。`Afterimage.exe` 是桌面入口。源码版也可用已安装该包的 `python -m afterimage`。可从任意工作目录用启动器的绝对路径。若此 Skill 单独复制到别处，从用户指定的安装目录、PATH 或现有项目定位启动器。全局选项 `--home <目录>` 写在子命令前。输出是 UTF-8 JSON。读资料不用打开桌面或加载模型。
 
 ## 先确定可见范围
 
