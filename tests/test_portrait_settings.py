@@ -42,12 +42,26 @@ class Environments(unittest.TestCase):
     def immediate(parent, work, success):
         success(work())
 
+    def test_first_setup_prefers_cuda_only_for_animation_and_does_not_save(self):
+        with patch.object(runner, "SETTINGS", self.file.parent / "new"), patch.object(runner, "probe") as probe:
+            animation = setup.Settings(None, "animation")
+            self.assertEqual(animation.device.currentData(), "cuda")
+            self.assertIn("CPU", animation.notice.text())
+            self.assertFalse(animation.save_button.isEnabled())
+            animation.device.setCurrentIndex(animation.device.findData("cpu"))
+            self.assertEqual(animation.device.currentData(), "cpu")
+            animation.reject()
+            self.assertEqual(runner.settings("animation"), {})
+            self.assertEqual(setup.Settings(None, "live").device.currentData(), "cpu")
+            probe.assert_not_called()
+
     def test_switch_verify_save_and_reopen_both_devices(self):
         def verify(kind, device, path):
             return "" if path == self.paths[device] else "不支持 CUDA"
 
         with patch.object(setup, "background", self.immediate), patch.object(runner, "probe", side_effect=verify):
             dlg = setup.Settings(None, "animation")
+            self.assertEqual(dlg.device.currentData(), "cpu")
             self.assertTrue(dlg.save_button.isEnabled())
             dlg.device.setCurrentIndex(1)
             self.assertFalse(dlg.save_button.isEnabled())

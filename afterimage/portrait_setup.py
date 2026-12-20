@@ -34,7 +34,8 @@ class Settings(QDialog):
             field = self.paths[key] = QLineEdit(cfg.get(key, ""))
             form.addRow(name, box(field, button("选择…", lambda checked=False, k=key: self.pick(k))))
         self.device = combo([("CPU", "cpu")] + ([("CUDA", "cuda")] if kind == "animation" else []))
-        self.device.setCurrentIndex(max(0, self.device.findData(cfg.get("device"))))
+        default_device = "cuda" if kind == "animation" else "cpu"
+        self.device.setCurrentIndex(max(0, self.device.findData(cfg.get("device", default_device))))
         self.active = self.device.currentData()
         self.check_button = button("重新检查", self.check_environment)
         self.save_button = button("保存", self.accept, "primary")
@@ -78,7 +79,8 @@ class Settings(QDialog):
         kind, device = self.kind, self.active
         path = self.paths["python"].text().strip()
         if not path:
-            self.notice.setText(f"请选择 {device.upper()} 对应的独立环境 python.exe。")
+            self.notice.setText("请选择支持 CUDA 的 Python 环境。没有可用的 NVIDIA 显卡时可改用 CPU。"
+                                if device == "cuda" else "请选择 CPU 对应的独立环境 python.exe。")
             return
         self.check_button.setEnabled(False)
         self.notice.setText(f"正在检查 {device.upper()} 环境…")
