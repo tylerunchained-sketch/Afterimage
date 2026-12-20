@@ -132,7 +132,9 @@ def _present(db, row, detail, low=0., high=math.inf, *, notes=False):
         result["text"] = row["full_text"] or result["text"]
     if row["start"] < low or row["end"] > high:
         result["overlaps_edge"] = True
-    if row["kind"] in ("asr", "text"):
+    if row["gap"]:
+        result["gap"] = True
+    elif row["kind"] in ("asr", "text"):
         result["source"] = row["kind"]
         result["track"] = row["track"]
         if row["style"]:
@@ -260,7 +262,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
         (m.ep<? OR ? IS NULL OR r.hi<=?) whole_review,
         json_extract(r.provenance,'$.kind') kind,json_extract(n.body,'$.style') style,
         json_extract(n.body,'$.track') track,json_extract(n.body,'$.flags') flags,
-        json_extract(n.body,'$.visible') visible,
+        json_extract(n.body,'$.visible') visible,json_extract(n.body,'$.gap') gap,
         CASE WHEN r.layer='audio' OR json_extract(r.provenance,'$.kind')='asr'
              THEN json_extract(n.body,'$.raw') END full_text,
         CASE WHEN r.layer='visual' AND json_extract(n.body,'$.visible') IS NULL
@@ -305,7 +307,7 @@ def query(db, scope, *, episodes=(), mid=None, layer=None, start=0., end=None, s
 
 def visual_record(db, scope, ref):
     data = query(db, scope, ref=ref)["items"]
-    if not data or data[0]["layer"] != "visual":
+    if not data or data[0]["layer"] != "visual" or data[0].get("gap"):
         raise ValueError(UNAVAILABLE)
     return data[0]
 

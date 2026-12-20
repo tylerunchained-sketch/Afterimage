@@ -11,6 +11,20 @@ from .support import FilmCase
 
 
 class MediaTests(FilmCase):
+    def test_millisecond_rounding_at_eof_cannot_create_an_extra_voice_fragment_on_resume(self):
+        path = self.root / "短声轨.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "color=s=64x64:d=6",
+                     "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4.673",
+                     "-af", "asetnsamples=n=512:p=0", "-c:v", "ffv1", "-g", "12", "-c:a", "pcm_s16le", path)
+        def parts(start):
+            return [(a, b, flags.get("gap", False)) for a, b, _, flags in
+                    samp.audio_windows(path, "1", {"window": 6.5}, lambda: None, start=start, stop=6.)]
+        for start in (0., .7, 1.33, 2.75, 3.9):
+            samples, gap = parts(start)
+            self.assertEqual(samples, (start, gap[0], False))
+            self.assertAlmostEqual(gap[0], 4.673, places=3)
+            self.assertEqual(parts(gap[0]), [gap])
+
     def test_non_square_pixels_are_corrected_in_new_runs_and_original_stills(self):
         path = self.root / "四比三.mkv"
         media.ffmpeg("-f", "lavfi", "-i", "testsrc2=size=720x480:rate=6:duration=1",

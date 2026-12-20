@@ -1,10 +1,76 @@
 """Boundary, signal and partial recovery cases."""
-from afterimage import library as lib, media, models, pipeline, reader, worker
+from unittest.mock import patch
+
+from afterimage import cinema, library as lib, media, models, pipeline, reader, sampling, worker
 from .support import FilmCase
 from .test_worker import fixture
 
 
 class BoundaryTests(FilmCase):
+    def test_truncated_file_cannot_claim_a_valid_silent_or_frozen_ending(self):
+        original = self.film(seconds=12).read_bytes()
+        path = self.root / "损坏尾部.mkv"
+        path.write_bytes(original[:len(original)*2//3])
+        mid = self.add(path)
+        models.save(self.home, fixture(self.root))
+        state = worker.start(self.db, foreground=True)
+        self.assertEqual({r["layer"] for r in state["failures"]}, {"audio", "visual"})
+        scope = reader.Scope("海岸", 1)
+        for layer in ("audio", "visual"):
+            rows = reader.query(self.db, scope, mid=mid, layer=layer)["items"]
+            self.assertTrue(rows)
+            self.assertLess(rows[-1]["end"], 10.)
+            self.assertFalse(any(r.get("gap") for r in rows))
+
+    def test_shorter_tracks_finish_with_empty_tail_without_fabricating_samples(self):
+        path = self.root / "多音轨.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "color=s=72x48:d=2",
+                     "-f", "lavfi", "-i", "sine=frequency=400:duration=1.5",
+                     "-f", "lavfi", "-i", "anullsrc=r=48000:d=8",
+                     "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "pcm_s16le", path)
+        mid = self.add(path, subs=lib.ASR)
+        models.save(self.home, fixture(self.root))
+        result = worker.start(self.db, foreground=True)
+        self.assertFalse(result["failures"])
+        self.assertEqual(result["progress"], 1.)
+        self.assertEqual(len((self.root / "calls.log").read_text().splitlines()), 3)
+        scope = reader.Scope("海岸", 1)
+        for layer, end in (("visual", 2.), ("audio", 1.5), ("subtitles", 1.5)):
+            rows = reader.query(self.db, scope, layer=layer, detail=True)["items"]
+            self.assertEqual([(r["start"], r["end"]) for r in rows], [(0., end), (end, 8.)])
+            tail = rows[-1]
+            self.assertTrue(tail["gap"])
+            self.assertEqual(tail["evidence"]["method"], "signal")
+            self.assertNotIn("source", tail)
+            self.assertNotIn("静音", tail["text"])
+            self.assertFalse(tail.get("frames"))
+        self.assertEqual(len(cinema.find(self.db, scope, "长镜头")["items"]), 1)
+        with self.assertRaises(ValueError):
+            reader.frame(self.db, scope, mid, 3, hd=True)
+        with self.assertRaises(ValueError):
+            reader.listen(self.db, scope, mid, 2, 3)
+
+    def test_short_audio_can_be_retried_from_last_real_sample(self):
+        path = self.root / "先结束.mkv"
+        media.ffmpeg("-f", "lavfi", "-i", "color=s=80x48:d=3",
+                     "-f", "lavfi", "-i", "sine=duration=2.895:sample_rate=48000",
+                     "-c:v", "ffv1", "-c:a", "pcm_s16le", path)
+        mid = self.add(path)
+        models.save(self.home, fixture(self.root))
+        with patch.object(sampling, "_track_ended", return_value=False):
+            failure = worker.start(self.db, foreground=True)["failures"]
+        self.assertEqual([f["layer"] for f in failure], ["audio"])
+        calls = (self.root / "calls.log").read_bytes()
+        scope = reader.Scope("海岸", 1)
+        first, = reader.query(self.db, scope, layer="audio")["items"]
+        self.assertAlmostEqual(first["end"], 2.895, places=3)
+        self.assertEqual(lib.retry(self.db, mid), 1)
+        self.assertFalse(worker.start(self.db, foreground=True)["failures"])
+        kept, gap = reader.query(self.db, scope, layer="audio")["items"]
+        self.assertEqual(kept, first)
+        self.assertEqual((gap["start"], gap["end"], gap["gap"]), (first["end"], 3., True))
+        self.assertEqual(calls, (self.root / "calls.log").read_bytes())
+
     def test_early_move_and_false_match(self):
         source = self.film()
         mid = self.add(source)

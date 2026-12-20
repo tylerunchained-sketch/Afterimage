@@ -544,7 +544,9 @@ class LibraryPage(QWidget):
         tags = [*record.get("flags", []), record["origin"].get("model", ""), record.get("style", ""),
                 record.get("reason", ""), "跨查询边界" if row.get("overlaps_edge") else ""]
         tooltip = record["ref"]
-        if kind == "visual":
+        if kind == "visual" and evidence.get("gap"):
+            tags = ["视频轨已结束"]
+        elif kind == "visual":
             tags.append("模型观察，细节请对照取样帧")
         if kind == "audio":
             if reader.AUDIO_QUOTE not in tags:
@@ -559,7 +561,7 @@ class LibraryPage(QWidget):
                                 else "模型留有疑点  ·  不影响自动处理")
         self.source.setToolTip(self.source.text() + "\n" + tooltip)
         self.frames = record.get("frames", [])
-        if not self.frames:
+        if not self.frames and kind != "visual":
             try:
                 at, path = reader.frame(self.db, self.scope, row["id"], row["start"])
                 self.frames.append({"at": at, "path": str(path), "near": True})

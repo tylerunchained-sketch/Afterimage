@@ -100,6 +100,9 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
         display = {} if params.get("display") else None
         for a, b, chosen, cuts in sampling.visual_windows(
                 item["path"], info, params, check, boundaries, start=start, stop=stop):
+            if not chosen:
+                yield a, b, None, {"gap": True}
+                continue
             # Keep all the selected frames, splitting full-HD reviews into balanced requests.
             groups = 1
             detail = sampling.detailed_still(chosen, cuts)
@@ -128,6 +131,8 @@ def windows(item, kind, params, check, start, stop, boundaries=()):
 def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, visual_type="general"):
     if payload is None:
         text = "此处无音频样本" if facts.get("gap") else "静音（解码样本全零）"
+        if kind == "visual":
+            text = "视频轨已结束，此处无画面样本"
         return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
@@ -275,7 +280,7 @@ def process(db, home, item, engine, check):
             # Serialize publishing a file and its reference with reclaiming unreferenced files.
             if not lib.active(db, item):
                 raise lib.Interrupted
-            frames = store_frames(home, payload) if kind == "visual" else []
+            frames = store_frames(home, payload) if kind == "visual" and payload else []
             text = result.get("visible", result["raw"])
             lib.record(db, item, n, a, b, brief(text), result, time.monotonic() - before,
                        frames=frames, review=follow)
@@ -283,8 +288,6 @@ def process(db, home, item, engine, check):
         cursor = b
         n += 1
         check(force=True)
-    if cursor < end - .05:
-        raise ValueError(f"音轨在 {lib.stamp(cursor)} 结束，已保留此前记录，请核对时长")
 
 
 def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=False, check=None,
@@ -312,7 +315,7 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
             for a, b, payload, facts in windows(item, kind, params, check, start, end):
                 result = analyze(engine, spec, kind, a, b, payload, facts, check, visual_type=visual_type)
                 if kind == "visual":
-                    result["frames"] = [at for at, _ in payload]
+                    result["frames"] = [at for at, _ in payload or ()]
                 observations.append({"start": a, "end": b, **result})
         finally:
             engine.close()

@@ -175,6 +175,8 @@ def find(db, scope, words, *, limit=8, offset=0, **filters):
     freq, matches = Counter(), []
     total = 0
     for item in reader.query(db, scope, layer="visual", notes=True, stream=True, **filters):
+        if item.get("gap"):
+            continue
         total += 1
         # Keep quotations intact but don't turn a negated feature into a positive hit.
         text = _NEGATIVE.sub(" ", item["text"].casefold())

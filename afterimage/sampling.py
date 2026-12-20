@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import av
 import numpy as np
 
+from .library import seconds
+
 PROFILES = {
     "standard": {"visual": (7.2, 6, 704), "audio": 6.5},
     "deep": {"visual": (4.6, 8, 960), "audio": 4.2},
@@ -115,6 +117,34 @@ def local_changes(chosen, cuts):
     return hits
 
 
+def _track_ended(movie, stream, base, end, stop, check):
+    """A shorter track is not a broken file. Require evidence beyond decoder EOF."""
+    if end is None or stop - end <= .05 or (movie.duration and stop > movie.duration / 1e6 + .05):
+        return False
+    if stream.duration is not None:
+        expected = float(((stream.start_time or 0) + stream.duration) * stream.time_base) - base
+        return abs(expected - end) <= .05
+    if tag := stream.metadata.get("DURATION"):
+        try:
+            return abs(seconds(tag) - base - end) <= .05
+        except ValueError:
+            pass
+    # Untagged tracks: verify the final packet and that another stream really continues.
+    # Seeking is safe here only after the decoder has drained.
+    movie.seek(int((base + max(0., end - 1)) * 1e6), backward=True)
+    last, other = -math.inf, -math.inf
+    for packet in movie.demux():
+        check()
+        if packet.pts is None or packet.stream.type not in ("video", "audio"):
+            continue
+        at = float((packet.pts + (packet.duration or 0)) * packet.time_base) - base
+        if packet.stream.index == stream.index:
+            last = max(last, at)
+        else:
+            other = max(other, at)
+    return abs(last - end) <= .05 and other >= stop - .05
+
+
 def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None):
     """Inspect every frame at low resolution. Bound retained candidates by motion and window length."""
     width, count, span = cfg["width"], cfg["frames"], cfg["window"]
@@ -130,13 +160,18 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
         previous = None
         buf, cuts, motion = [], 0, 0.
         last = -1.
+        decoded_end = None
         for frame in movie.decode(stream):
             if frame.pts is None:
                 continue
             t = round(frame.time - base, 6)
             if t >= stop:
+                decoded_end = None
                 break
-            if t < start or t <= last:
+            if t <= last:
+                continue
+            decoded_end = round(t + float(frame.duration * frame.time_base), 6) if frame.duration else None
+            if t < start:
                 continue
             check()
             last = t
@@ -175,13 +210,20 @@ def visual_windows(path, info, cfg, check, boundaries=(), *, start=0., stop=None
                 frame = frame.reformat(width=width, height=max(2, round(frame.height * width / frame.width)),
                                        format="yuv420p10le" if display and _hdr(frame) else "yuv420p")
             buf.append(Sample(t, frame, delta, cut, original, sar))
-        if not buf:
+        short = decoded_end is not None and stop - decoded_end > .05
+        gap = short and _track_ended(movie, stream, base, decoded_end, stop, check)
+        if not buf and not (gap and decoded_end <= start):
             raise ValueError("所选时间内未读到带时间的画面")
-        if stop - last > max(2., span * .6):
+        if decoded_end is None and stop - last > max(2., span * .6):
             raise ValueError(f"视频在 {last:.2f}s 提前结束，请检查音画时长")
-        picked = choose(buf, count)
-        buf.clear()
-        yield start, stop, *picked
+        if buf:
+            picked = choose(buf, count)
+            buf.clear()
+            yield start, decoded_end if short else stop, *picked
+        if gap:
+            yield max(start, decoded_end), stop, [], []
+        elif short:
+            raise ValueError(f"视频在 {decoded_end:.2f}s 提前结束，已保留此前记录，请检查音画时长")
 
 
 def original_frame(path, info, at):
@@ -197,6 +239,11 @@ def original_frame(path, info, at):
             if t > at:
                 break
             found = t, frame
+        else:
+            if found and found[1].duration:
+                end = found[0] + float(found[1].duration * found[1].time_base)
+                if _track_ended(movie, stream, base, end, at, lambda: None):
+                    raise ValueError("视频轨已结束，此处无画面样本")
         if found is None:
             raise ValueError("此时还没有可见画面")
         return found[0], jpeg(found[1], sar=float(stream.sample_aspect_ratio or 1), display={})
@@ -210,7 +257,7 @@ def wav(samples, rate):
     return out.getvalue()
 
 
-def _pcm(path, track, rate, start, stop, check):
+def _pcm(path, track, rate, start, stop, check, *, include_tail=False):
     """Yield small planar-decoded blocks and explicit timestamp gaps. Never collect a whole film."""
     if track is None:
         raise ValueError("原片缺少音轨")
@@ -220,14 +267,18 @@ def _pcm(path, track, rate, start, stop, check):
         stream = movie.streams[int(track)]
         base = _seek(movie, start)
         converter = av.AudioResampler(format="fltp", rate=rate)
+        last_frame = None
 
         def chunks():
+            nonlocal last_frame
             for frame in movie.decode(stream):
                 check()
+                last_frame = frame
                 yield from converter.resample(frame)
             yield from converter.resample(None)
 
         received = False
+        decoded_end = None
         for block in chunks():
             if block.pts is None:
                 raise ValueError("声音缺少时间信息")
@@ -235,6 +286,7 @@ def _pcm(path, track, rate, start, stop, check):
             # Matroska timestamps frequently have only millisecond precision.
             if received and abs(pos - cursor) <= rate * .0025:
                 pos = cursor
+            decoded_end = (pos + block.samples) / rate
             if pos + block.samples <= cursor:
                 continue
             if limit is not None and cursor >= limit:
@@ -251,6 +303,19 @@ def _pcm(path, track, rate, start, stop, check):
                 received = True
             if limit is not None and cursor >= limit:
                 return
+        if (include_tail and limit is not None and cursor < limit
+                and _track_ended(movie, stream, base, decoded_end, stop, check)):
+            # Resampling after a seek can shift the last timestamp by a few samples.
+            # Anchor the gap to the last source frame so a retry cannot reclassify that
+            # rounding residue as another sound. All decoded samples stay in the clip.
+            if received and last_frame is not None and last_frame.pts is not None:
+                tick = float(last_frame.time_base)
+                ticks = math.ceil(last_frame.samples / last_frame.sample_rate / tick - 1e-9)
+                end_time = last_frame.time - base + ticks * tick
+                edge = math.ceil(end_time * rate - 1e-6)
+                if start < edge / rate and abs(cursor - edge) <= rate * .0025:
+                    cursor = edge
+            yield cursor, limit, None
 
 
 def _rises(samples, rate):
@@ -294,7 +359,7 @@ def audio_windows(path, track, cfg, check, *, start=0., stop=None):
     length = 0
     cursor = None
 
-    def drain(final):
+    def drain(final, until=None):
         nonlocal length, cursor, pending
         while length and (final or length >= size + (margin + 2) * unit):
             data = np.concatenate(pending, axis=0)
@@ -305,14 +370,15 @@ def audio_windows(path, track, cfg, check, *, start=0., stop=None):
                 power = np.sqrt(np.mean(blocks * blocks, axis=(1, 2)))
                 cost = power / max(1.e-12, float(power.mean())) + np.abs(np.arange(len(power)) - margin) / 65
                 end = lo + int(np.argmin(cost)) * unit + unit // 2
-            yield cursor / rate, (cursor + end) / rate, *_clip(data[:end], rate)
+            edge = until if end == length and until is not None else cursor + end
+            yield cursor / rate, edge / rate, *_clip(data[:end], rate)
             length -= end
             cursor += end
             pending = [data[end:]] if length else []
 
-    for a, b, data in _pcm(path, track, rate, start, stop, check):
+    for a, b, data in _pcm(path, track, rate, start, stop, check, include_tail=True):
         if data is None:
-            yield from drain(True)
+            yield from drain(True, a)
             yield a / rate, b / rate, None, {"gap": True}
             cursor = b
             continue
@@ -324,6 +390,8 @@ def audio_windows(path, track, cfg, check, *, start=0., stop=None):
     if cursor is None:
         raise ValueError("未解码到音频样本")
     yield from drain(True)
+    if stop is not None and cursor / rate < stop - .05:
+        raise ValueError(f"音轨在 {cursor / rate:.3f}s 提前结束，已保留此前记录，请核对时长")
 
 
 def original_audio(path, track, start, end):
