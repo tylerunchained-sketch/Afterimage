@@ -51,7 +51,8 @@ def visible(db, scope, mid=None, *, include_exclusions=False):
 def matches(marks, search):
     for ref, data in marks.items():
         names = [r["name"] for r in data.get("characters", ())]
-        names.append(data.get("user_check", {}).get("comment", ""))
+        check = data.get("user_check", {})
+        names.extend((check.get("comment", ""), check.get("question", "")))
         if any(search.casefold() in text.casefold() for text in names):
             yield ref
 
@@ -83,8 +84,10 @@ def visibility(scope, visible_from):
     return required
 
 
-def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None):
+def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None, question=None):
     comment = comment.strip()
+    if question is not None and (state != "correction" or not question.strip() or not comment):
+        raise ValueError("请填写对这条问题的回答。")
     if state not in STATES or (state == "correction") != bool(comment):
         raise ValueError("补充时请写明看到或听到的内容。其他选项不需要文字。")
 
@@ -101,6 +104,9 @@ def check(db, scope, ref, state, comment="", *, visible_from=None, expected=None
             mark["requires"] = current["requires"]
         if comment:
             mark["comment"] = comment
+        if question is not None:
+            # Keep the existing check format readable by earlier desktop releases.
+            mark["question"] = question
         if not reviews or reviews[-1] != mark:
             reviews.append(mark)
         return mark

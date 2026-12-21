@@ -114,10 +114,10 @@ def parser():
         output.add_argument("--raw", action="store_true", help="向标准输出直接写入 JPEG 字节")
     p = cmd("checks", "可选的核对片段，不会暂停队列", scope=True)
     p.add_argument("--id", type=int, nargs="+")
-    p = cmd("check", "记录用户看过、仍不清楚、补充或重新提醒", scope=True)
+    p = cmd("check", "记录用户回答、看过、仍不清楚、补充或重新提醒", scope=True)
     p.add_argument("ref")
-    p.add_argument("state", choices=user.STATES)
-    p.add_argument("--comment", default="", help="用户明确给出的补充或纠错")
+    p.add_argument("state", choices=[*user.STATES, "answer"])
+    p.add_argument("--comment", default="", help="用户明确给出的回答、补充或纠错")
     visible_help = "默认沿用本次范围，可按用户要求填写更早的进度，如 3 或 3@12:30"
     p.add_argument("--visible-from", help=visible_help)
     cast = cmd("cast", "本次范围内用户已标明的角色参考图", scope=True)
@@ -291,6 +291,13 @@ def read(db, a):
     if c == "checks":
         return attention.suggestions(db, scope, ids=a.id)
     if c == "check":
+        if a.state == "answer":
+            question = next((item["question"] for item in attention.suggestions(db, scope)
+                             if item["ref"] == a.ref), None)
+            if not question:
+                raise ValueError("本次范围内找不到该待核对问题，请重新查看 checks。")
+            return user.check(db, scope, a.ref, "correction", a.comment,
+                              question=question, visible_from=a.visible_from)
         return user.check(db, scope, a.ref, a.state, a.comment, visible_from=a.visible_from)
     if c == "cast":
         return user.gallery(db, scope, a.name, excluded=a.excluded)

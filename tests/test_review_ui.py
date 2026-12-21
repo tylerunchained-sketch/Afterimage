@@ -327,6 +327,84 @@ class ReviewUI(SyntheticLibrary):
             self.assertEqual(dlg.grid.item(dlg.pictures.index(None)).flags(), Qt.NoItemFlags)
             dlg.reject()
 
+    def test_answer_question_then_find_edit_and_reopen(self):
+        p = self.page
+        p.checks.click()
+        ref = p.selected["ref"]
+        original = p.selected["evidence"]["raw"]
+        question = p.entries[0]["question"]
+        self.assertTrue(p.answer.isVisible())
+        seen = []
+
+        def respond():
+            dlg = QApplication.activeModalWidget()
+            QTimer.singleShot(0, dlg, dlg.reject)
+            prompt, reply = dlg.findChildren(QPlainTextEdit)
+            save = next(b for b in dlg.findChildren(QPushButton) if b.text() == "保存回答")
+            reply.setPlainText("  ")
+            seen.append((prompt.toPlainText(), prompt.isReadOnly(), save.isEnabled()))
+            reply.setPlainText("还拿着杯子")
+            dlg.findChild(QLineEdit).setText("2")
+            save.click()
+            seen.append((dlg.isVisible(), reply.toPlainText()))
+            dlg.findChild(QLineEdit).clear()
+            save.click()
+
+        with patch("afterimage.viewer.error") as warning:
+            QTimer.singleShot(0, respond)
+            p.answer.click()
+        warning.assert_called_once()
+        self.assertEqual(seen, [(question, True, False), (True, "还拿着杯子")])
+        self.assertFalse(p.checking)
+        self.assertFalse(p.suggestions)
+        p.filter.setText("杯子")
+        p.search()
+        self.assertEqual(p.selected["ref"], ref)
+        self.assertEqual(p.selected["evidence"]["raw"], original)
+        self.assertIn("原问题  ·  " + question, p.raw.toPlainText())
+        self.assertIn("你的回答  ·  还拿着杯子", p.raw.toPlainText())
+        with patch.object(p, "answer_dialog", return_value=("左手还拿着杯子", "")) as edit:
+            p.feedback("answer")
+        edit.assert_called_once_with(question, "还拿着杯子")
+        self.assertIn("左手", p.raw.toPlainText())
+        p.feedback("open")
+        self.assertIsNone(p.selected)
+        self.assertEqual(p.suggestions[0]["question"], question)
+
+    def test_answer_advances_to_next_question(self):
+        p = self.page
+        self.record(self.add(ep=2), "white")
+        body = lib.pack({"raw": "需复核：招牌文字是否完整", "flags": ["辨识疑点"]})
+        self.db.execute("UPDATE notes SET body=? WHERE brief='测试' AND version IN "
+                        "(SELECT version FROM runs WHERE media=(SELECT id FROM media WHERE ep=2))", (body,))
+        p.through.setText("2")
+        p.confirm()
+        p.checks.click()
+        first, second = p.entries
+        with patch.object(p, "answer_dialog", return_value=("已经放下", "")) as answer:
+            p.answer.click()
+        answer.assert_called_once_with(first["question"], "")
+        self.assertTrue(p.checking)
+        self.assertEqual(p.selected["ref"], second["ref"])
+        self.assertIn(second["question"], p.raw.toPlainText())
+        self.assertNotIn("已经放下", p.raw.toPlainText())
+
+    def test_answer_cancel_and_selection_change_leave_question_pending(self):
+        p = self.page
+        p.checks.click()
+        with patch.object(p, "answer_dialog", return_value=None):
+            p.answer.click()
+        self.assertTrue(p.checking)
+
+        def refresh(*_):
+            p.search()
+            return "过期回答", ""
+
+        with patch.object(p, "answer_dialog", side_effect=refresh):
+            p.answer.click()
+        self.assertFalse(user.visible(self.db, p.scope))
+        self.assertTrue(p.suggestions)
+
     def test_correction_navigation_and_version(self):
         p = self.page
         p.checks.click()

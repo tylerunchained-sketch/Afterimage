@@ -146,6 +146,26 @@ class AnnotationTests(SyntheticLibrary):
                 self.db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
                                 (self.ref.split("/")[0], n, n*step, n*step+4, "模型观察", body))
 
+    def test_answer_is_bound_to_the_visible_question_and_scope(self):
+        self.doubts(["手中物品是否放下", "招牌文字是否完整"])
+        first, second = self.cli("checks")
+        with self.assertRaises(ValueError):
+            self.cli("check", first["ref"], "answer", "--comment", " ")
+        with self.assertRaises(ValueError):
+            self.cli("check", first["ref"], "answer", "--comment", "还拿着杯子", through="1@3")
+        mark = self.cli("check", first["ref"], "answer", "--comment", "还拿着杯子")
+        self.assertEqual(mark["question"], first["question"])
+        self.assertEqual(self.cli("checks"), [second])
+        self.assertEqual(self.cli("checks", through="1"), [first, second])
+        self.assertFalse(self.cli("query", "--search", "杯子", through="2@2.9")["items"])
+        item, = self.cli("query", "--search", "杯子", "--detail")["items"]
+        self.assertEqual(item["user_check"]["comment"], "还拿着杯子")
+        self.assertNotIn("杯子", str(item["evidence"]))
+        with self.assertRaises(ValueError):
+            self.cli("check", first["ref"], "answer", "--comment", "重复")
+        self.cli("check", first["ref"], "open")
+        self.assertEqual(self.cli("checks"), [first, second])
+
     def test_cap_after_merging_before_dismiss_no_refill(self):
         self.doubts(["手中物品的动作"]*45, step=11)
         self.assertEqual(len(self.cli("checks", through="1@30")), 2)

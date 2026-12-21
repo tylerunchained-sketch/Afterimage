@@ -44,7 +44,8 @@
 - 用户确认具体角色、图片和位置后，用 `mark 版本/序号 --at 42.125 --name "小鹿" --point 0.2 0.6`。时间须与该条 `get` 返回的某帧完全相同。可重复选其他角度。按用户要求撤回用 `unmark 版本/序号 标记编号`，编号从 `cast` 的 `key` 取得。
 - 用户明确排除并要记住时用 `mark 版本/序号 --pick 3 --name "小鹿" --point 0.2 0.6 --exclude`。只表示该位置的人不是小鹿。其他位置仍可出现小鹿。用 `cast --excluded --name "小鹿"` 单独查排除记录，按其 `ref` 和 `key` 执行 `unmark` 可撤回。肯定和排除各自保留，若冲突，先核对原图和标记。两类操作都遵守同一观看范围和可见时间。
 - 对照图的第 2 号对应同次 `portraits` 输出中 `items[1]`。若用 `--neighbors --out`，每行只给中间一格编号，左右帮助核对动作，空格不补猜。如需代码取值，PowerShell 用 `$p = $result.items[1]` 取得原页那一项，再用 `mark $p.ref --pick $p.pick --point $p.point[0] $p.point[1] --name '小鹿'` 加上本次范围。`--pick` 是这条记录的图号，可避免把 `--at` 的秒数四舍五入。二者只传一个。不要从缩略图重新估算坐标。若框中不是目标或多人重叠，改为请用户确认具体位置。所有未确认候选都留在此次检索中。
-- `checks` 可用 `--id 7` 限定条目。用户说看过用 `check 版本/序号 seen`，看不清用 `unclear`，明确补充用 `check 版本/序号 correction --comment "原话"`。用 `open` 撤回本条核对结果。原始观察与复核原文不变。
+- `checks` 可用 `--id 7` 限定条目。用户明确要求记录对某个问题的回答时，用该问题的 `ref` 执行 `check 版本/序号 answer --comment "用户原话"`。原问题保存在 `user_check.question`，用户回答保存在 `user_check.comment`，两者遵守同一可见范围。不要替用户作答。
+- 用户说看过用 `check 版本/序号 seen`，看不清用 `unclear`，明确补充用 `check 版本/序号 correction --comment "原话"`。用 `open` 撤回本条核对结果。原始观察与复核原文不变。
 
 ## 已保存的资料
 

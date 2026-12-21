@@ -87,11 +87,13 @@ class LibraryPage(QWidget):
         self.meet.setToolTip("在当前集数和时间内看候选图、匹配已确认的角色，或按字幕中的称呼查找")
         self.mark = button("标角色", lambda: self.gallery(self.frames[self.index]), "link")
         self.mark.setToolTip("在这一帧点选人物或动物并填写名字，其他画面不会自动套用")
-        self.checked = button("已看过", lambda: self.feedback("seen"), "primary")
+        self.answer = button("回答问题…", lambda: self.feedback("answer"), "primary")
+        self.answer.setToolTip("直接写下你看到或听到的内容，回答会和问题一起保存")
+        self.checked = button("已看过", lambda: self.feedback("seen"))
         self.unclear = button("看不清", lambda: self.feedback("unclear"))
-        self.correct = button("补充或纠错…", lambda: self.feedback("correction"), "link")
+        self.correct = button("纠错…", lambda: self.feedback("correction"), "link")
         self.decisions = QWidget()
-        self.decisions.setLayout(box(self.checked, self.unclear, self.correct, gap=4))
+        self.decisions.setLayout(box(self.answer, self.checked, self.unclear, self.correct, gap=4))
         self.heading = label("选择一条记录", "h2")
         self.source = label("", "small", True)
         self.heading.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -388,6 +390,53 @@ class LibraryPage(QWidget):
             self.refresh_checks()
             self.load(0)
 
+    def answer_dialog(self, question, previous):
+        scope = self.scope
+        dialog = QDialog(self)
+        dialog.setWindowTitle("修改回答" if previous else "回答问题")
+        record = self.selected
+        where = f'第 {record["episode"]} 集  ·  {lib.LABELS[record["layer"]]}  ·  {lib.stamp(record["start"])}'
+        prompt = QPlainTextEdit(question)
+        prompt.setReadOnly(True)
+        prompt.setStyleSheet("background:#eaf4f2; border:0; color:#184e47;")
+        prompt.setAccessibleName("待核对的问题")
+        prompt.setMaximumHeight(100)
+        text = QPlainTextEdit(previous)
+        text.setAccessibleName("你的回答")
+        text.setPlaceholderText("直接回答上面的问题。可以只写你能确认的部分。")
+        visible = visibility_field(scope)
+
+        def accept():
+            try:
+                user.visibility(scope, visible.text().strip())
+            except ValueError as exc:
+                error(dialog, exc)
+                visible.setFocus()
+                return
+            dialog.accept()
+
+        save = button("保存回答", accept, "primary")
+        save.setEnabled(bool(previous))
+        text.textChanged.connect(lambda: save.setEnabled(bool(text.toPlainText().strip())))
+        layout = box(label(where, "muted"), prompt, label("你的回答", "h2"), text,
+                     box(label("回答最早可见"), visible, None),
+                     label("留空沿用本次观看范围。回答单独保存，保留模型原文。", "muted", True),
+                     box(None, button("取消", dialog.reject), save), vertical=True, gap=8)
+        layout.setContentsMargins(18, 18, 18, 18)
+        dialog.setLayout(layout)
+        # Leave the selected frame visible beside the question.
+        dialog.resize(min(560, max(390, self.results.width())), 424)
+        pos = self.results.mapToGlobal(self.results.rect().center()) - dialog.rect().center()
+        screen = self.results.screen().availableGeometry()
+        dialog.move(max(screen.left(), min(pos.x(), screen.right() - dialog.width())),
+                    max(screen.top(), min(pos.y(), screen.bottom() - dialog.height() - 40)))
+        text.setFocus()
+        try:
+            if dialog.exec():
+                return text.toPlainText().strip(), visible.text().strip()
+        finally:
+            dialog.deleteLater()
+
     def correction_dialog(self):
         scope = self.scope
         dialog = QDialog(self)
@@ -444,8 +493,19 @@ class LibraryPage(QWidget):
         if not self.selected:
             return
         target = self.selected
-        comment, visible = "", None
-        if state == "correction":
+        comment, visible, question = "", None, None
+        if state == "answer":
+            mark = target.get("user_check", {})
+            previous = mark.get("comment", "") if mark.get("question") else ""
+            question = mark.get("question") or target.get("question")
+            if not question:
+                return
+            reply = self.answer_dialog(question, previous)
+            if not reply or not self.still_selected(target):
+                return
+            comment, visible = reply
+            state = "correction"
+        elif state == "correction":
             correction = self.correction_dialog()
             if not correction or not self.still_selected(target):
                 return
@@ -453,7 +513,7 @@ class LibraryPage(QWidget):
         try:
             index = self.results.currentRow()
             user.check(self.db, self.scope, target["ref"], state, comment, visible_from=visible,
-                       expected=target.get("user_check"))
+                       expected=target.get("user_check"), question=question)
             self.refresh_checks()
             if self.checking and not self.suggestions:
                 self.search()
@@ -462,6 +522,8 @@ class LibraryPage(QWidget):
                 self.load(self.offset, navigating=True)
                 if self.entries:
                     self.results.setCurrentCell(min(index, len(self.entries)-1), 0)
+            if question:
+                self.window.message("回答已保存。可在时间线搜索回答，点“复核”修改或撤回。")
         except ValueError as exc:
             error(self, exc)
 
@@ -570,6 +632,8 @@ class LibraryPage(QWidget):
         for n, row in enumerate(self.entries):
             source = "听写" if row.get("source") == "asr" else lib.LABELS[row["layer"]]
             text = row["question" if self.checking else "text"].replace("\n", " ")
+            if (mark := row.get("user_check", {})).get("question"):
+                text = "你的回答  ·  " + mark["comment"].replace("\n", " ") + "  ·  " + text
             if row.get("characters"):
                 text = "、".join(dict.fromkeys(r["name"] for r in row["characters"])) + "  ·  " + text
             cell(view, n, 0, row["episode"])
@@ -614,9 +678,13 @@ class LibraryPage(QWidget):
         evidence = record["evidence"]
         text = evidence.get("visible", evidence.get("raw", record["text"]))
         if "question" in row:
+            record["question"] = row["question"]
             text = f'待核对  ·  {row["question"]}\n观察  ·  {text}'
         if mark := record.get("user_check"):
-            text = user.STATES[mark["state"]] + "  " + mark.get("comment", "") + "\n\n" + text
+            if mark.get("question"):
+                text = f'原问题  ·  {mark["question"]}\n你的回答  ·  {mark["comment"]}\n\n观察  ·  {text}'
+            else:
+                text = user.STATES[mark["state"]] + "  " + mark.get("comment", "") + "\n\n" + text
         if roles := record.get("characters"):
             labels = "、".join(f'{r["name"]}（{lib.stamp(r["at"])}）' for r in roles)
             text = "用户标记  ·  " + labels + "\n\n" + text
@@ -911,6 +979,7 @@ class LibraryPage(QWidget):
     def review_menu(self):
         target = self.selected
         menu = QMenu(self)
+        edit = menu.addAction("修改回答…") if target.get("user_check", {}).get("question") else None
         correction = menu.addAction("补充或纠错…")
         reopen = menu.addAction("撤回本条核对结果") if self.selected.get("user_check") else None
         menu.addSeparator()
@@ -919,6 +988,8 @@ class LibraryPage(QWidget):
         action = menu.exec(self.review.mapToGlobal(self.review.rect().bottomLeft()))
         if not action or not self.still_selected(target):
             return
+        if action == edit:
+            return self.feedback("answer")
         if action == correction:
             return self.feedback("correction")
         if action and action == reopen:
