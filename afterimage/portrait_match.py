@@ -228,19 +228,30 @@ def reference_use(name, marks, refs, positive):
                  if any(m["name"] == name and not m.get("excluded") for m in labels)}
     head = sum(not set(index.PROFILES).isdisjoint(modes) for modes in usable.values())
     result = {"head": head, "body_only": len(usable)-head, "unused": len(annotated-usable.keys())}
+    # Only summarise comparable head embeddings. Keep all originals for matching,
+    # even if several examples are nearly identical in this feature space.
+    comparable = sum(len(positive.get((mode, name), ())) for mode in index.PROFILES) == head
     for mode in index.PROFILES:
         current = positive.get((mode, name), ())
         if len(current) < 2:
             continue
         # Flag a disconnected angle without rejecting it or deciding these are different people.
         vectors = np.stack(current)
+        keep = np.ones(head, dtype=bool) if comparable and len(current) == head else None
         floor = {"animation": .32, "live": .15, "live-arc": .09}[mode]
         for start in range(0, len(current), 128):
             scores = vectors[start:start+128] @ vectors.T
+            if keep is not None:
+                for i, row in enumerate(scores, start):
+                    if keep[i]:
+                        keep[i+1:] &= row[i+1:] < .90
             np.fill_diagonal(scores[:, start:], -1.)
             if (scores.max(axis=1) < floor).any():
                 result["check_angles"] = True
-                break
+                if keep is None:
+                    break
+        if keep is not None:
+            result["groups"] = int(keep.sum())
     return result
 
 

@@ -5,7 +5,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from .portrait_match import Hit, LEVELS, MARGIN, _banned
+from .portrait_match import Hit, LEVELS, MARGIN, _banned, _eligible
 
 
 def _gain(choices, missed):
@@ -43,13 +43,38 @@ def _gain(choices, missed):
     return np.array(result)
 
 
+def _close_call(pic, name):
+    """A tie is a question for the user, never a match or a motion anchor."""
+    view = pic.head
+    if view.scores is None or not len(view.regions):
+        return None
+    scores = _eligible(pic, view, name)
+    i = int(scores.argmax())
+    value = float(scores[i])
+    if value < LEVELS[view.mode][1] or _banned(pic, view, i, name):
+        return None
+    rival = float(view.rivals[i]) if view.rivals is not None else -1.
+    if rival > value + MARGIN:
+        return None
+    if rival >= value - MARGIN:
+        reason = "这个位置也像另一个已标角色，请对照发型、五官和服装。"
+    elif len(scores) > 1 and np.partition(scores, -2)[-2] >= value - MARGIN:
+        reason = "同一画面有两处相似度接近，请核对金圈，必要时点图调整。"
+    else:
+        return None
+    return Hit(view, i, value, "suggestion", {"priority": "conflict", "reason": reason})
+
+
 def suggest(pictures, hits, name):
     """Score the likely incremental benefit, including views we cannot yet recognise."""
     candidates, missed = defaultdict(list), defaultdict(list)
+    covered = {h.view.frame["ref"] for h in hits if h and h.primary}
+    covered.update(pic.head.frame["ref"] for pic in pictures
+                   if any(x["name"] == name and not x.get("excluded") for x in pic.labels))
     for pic, hit in zip(pictures, hits, strict=True):
         if any(x["name"] == name and not x.get("excluded") for x in pic.labels):
             continue
-        if not hit or not hit.primary:
+        if pic.head.frame["ref"] not in covered:
             for view in (pic.head, pic.body):
                 if view is None or view.scores is None:
                     continue
@@ -57,10 +82,18 @@ def suggest(pictures, hits, name):
                     if (value >= LEVELS[view.mode][1] - .12 and not _banned(pic, view, i, name)
                             and (view.rivals is None or value >= view.rivals[i])):
                         missed[view.mode].append((view, i))
+        if hit is None or hit.view is pic.body:
+            question = _close_call(pic, name)
+            if question:
+                candidates[question.view.mode].append(question)
+                continue
         if hit is None or hit.i < 0:
             continue
         view, i = hit.view, hit.i
         if view.scores is None:
+            continue
+        if view is pic.head and view.scores[i] >= LEVELS[view.mode][2]:
+            # Clear matches remain available in the ordinary similarity search.
             continue
         extra = {k: v for k, v in hit.details.items() if k in ("anchor", "appearance")}
         if view is pic.body:
@@ -82,7 +115,10 @@ def suggest(pictures, hits, name):
         if not np.isfinite(normal):
             normal = low + .10
         for hit, count in zip(choices, _gain(choices, missed[mode]), strict=True):
-            if count:
+            conflict = hit.details.get("priority") == "conflict"
+            if conflict:
+                reason = hit.details["reason"]
+            elif count:
                 reason = "其他画面也有相似外观，请确认这个角度是否仍是同一人"
             elif "anchor" in hit.details:
                 reason = "相邻画面提供了位置线索，请确认这个新角度"
@@ -90,16 +126,17 @@ def suggest(pictures, hits, name):
                 reason = "这个角度与现有参考有差异，请核对是否同一人"
             if mode.endswith("-body"):
                 reason = "核对衣着和身体位置。" + reason
+            if not conflict:
+                hit.details["priority"] = "borderline" if hit.value < normal else "angle"
             hit.details.update(gain=int(count), reason=reason)
-            # A lone borderline example should not outrank a useful, recognisable pose.
-            quality = min(1., max(0., (hit.value-low)/(normal-low)))
-            novelty = 1. - abs(hit.value-normal)
+            # Prefer the boundary of the normal search over another easy match.
+            proximity = max(0., 1. - abs(hit.value-normal) / (normal-low))
             corroborated = "anchor" in hit.details or "appearance" in hit.details
             # Weight different views by how much evidence the user will have to judge them.
             x, y, r, b, detection = hit.region[:5]
             size = min(1., float(np.sqrt((r-x)*(b-y))) / .13)
-            rank = float(np.log1p(count)) * (.50+.38*quality+.20*corroborated)
-            rank += novelty + .25*size + .25*float(detection)
+            rank = float(np.log1p(count)) * .55 + .35*corroborated
+            rank += .95*proximity + .45*size + .35*float(detection) + .65*conflict
             if mode.endswith("-body"):
                 rank -= .35
             yield rank, hit

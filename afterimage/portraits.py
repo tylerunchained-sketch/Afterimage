@@ -75,6 +75,9 @@ def _diverse(candidates, stop):
     if not candidates:
         return []
     values = np.array([row[0] for row in candidates])
+    # Mix close calls with unfamiliar views. A crowd of similar rivals should
+    # not fill the entire first batch just because it occurs in many scenes.
+    priorities = np.array([hit.details.get("priority", "") for _, hit, _ in candidates])
     selected = []
     previous = {}
     for _ in range(min(stop, len(candidates))):
@@ -92,6 +95,9 @@ def _diverse(candidates, stop):
         ids, matrix = previous[mode]
         sims = np.einsum("ij,j->i", matrix, region[5:])
         values[ids] -= np.maximum(0., sims - LEVELS[mode][1]) * 1.8
+        if priorities[i]:
+            values[priorities == priorities[i]] -= .65
+            values[ids[sims >= .90]] -= 2.
     return selected
 
 

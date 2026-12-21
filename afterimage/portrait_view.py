@@ -25,6 +25,7 @@ from .ui import background, box, button, combo, error, label, panel
 PAGE = 12
 HINTS = {"similar": "相似图", "weak": "相似依据较弱", "suggestion": "建议补图",
          "appearance": "身体外观待核对", "continuity": "相邻画面待核对"}
+PRIORITIES = {"conflict": "难区分", "borderline": "相似度偏低", "angle": "外观有差异"}
 
 
 def _page(home, scope, params):
@@ -64,7 +65,9 @@ class PortraitBrowser(QDialog):
         self.name.setEditable(True)
         self.name.setInsertPolicy(QComboBox.NoInsert)
         self.name.lineEdit().setPlaceholderText("输入名字或选已有名字")
-        for name in user.gallery(page.db, self.scope):
+        self.counts = {name: len(rows) for name, rows in user.gallery(page.db, self.scope).items()}
+        self.last_name = None
+        for name in self.counts:
             self.gallery.addItem("按角色查找 · " + name, name)
             self.name.addItem(name)
         self.name.setCurrentIndex(-1)
@@ -82,13 +85,21 @@ class PortraitBrowser(QDialog):
         for control in (self.cue, self.words):
             control.setClearButtonEnabled(True)
             control.returnPressed.connect(self.search)
-        self.method = combo([("找相似图", None), ("扩大范围", "wider"),
-                             ("建议补图", "suggest"), ("找弱线索", "leads")])
-        self.method.setToolTip("选择角色后可扩大相似范围、优先看有助补充参考的图，或查找更弱的线索。")
+        self.method = combo([("优先补图", "suggest"), ("找相似图", None),
+                             ("扩大范围", "wider"), ("找弱线索", "leads")])
+        self.method.setToolTip("优先补图会挑出难区分或外观不同的候选。找相似图用于查找已有参考能识别的画面。")
         self.method.setEnabled(False)
         self.method.activated.connect(self.mode)
         self.gallery.activated.connect(self.mode)
         self.go = button("查找", self.search, "primary")
+        self.progress = label("", "h2", True)
+        self.advice = label("", "muted", True)
+        self.switch = button("优先补图", self.switch_search, "link")
+        self.switch.hide()
+        guide_row = box(box(self.progress, self.advice, vertical=True, gap=3), self.switch)
+        guide_row.setStretch(0, 1)
+        guide = panel(guide_row, margin=8)
+        guide.setStyleSheet("QFrame#panel {background:#e6f4f0;border:1px solid #cce7df;} QLabel#h2 {color:#115e52;}")
         self.grid = QListWidget()
         self.grid.setViewMode(QListView.IconMode)
         self.grid.setMovement(QListView.Static)
@@ -102,6 +113,7 @@ class PortraitBrowser(QDialog):
         self.next = button("下一页", self.skip, "link")
         self.status = label("", "muted", True)
         self.photo = Frame(True)
+        self.photo.setMinimumHeight(150)
         self.photo.picked.connect(self.reposition)
         self.photo.setToolTip("点击图中其他位置可调整金圈并勾选本图。确认或排除后才会保存。")
         self.caption = label("", "muted", True)
@@ -125,7 +137,7 @@ class PortraitBrowser(QDialog):
         body = box(left, right)
         body.setStretch(0, 5)
         body.setStretch(1, 4)
-        layout = box(filters, body, vertical=True)
+        layout = box(filters, guide, body, vertical=True)
         layout.setContentsMargins(16, 16, 16, 16)
         self.setLayout(layout)
         self.resize(QSize(1080, 670).boundedTo(self.screen().availableSize()))
@@ -156,11 +168,61 @@ class PortraitBrowser(QDialog):
 
     def mode(self):
         name = self.gallery.currentData()
-        if not name:
-            self.method.setCurrentIndex(0)
+        if not name or not self.query or name != self.query["name"]:
+            self.method.setCurrentIndex(self.method.findData("suggest"))
         self.method.setEnabled(bool(name))
         self.name.setCurrentText(name or "")
         self.search()
+
+    def switch_search(self):
+        if not self.query["name"]:
+            self.gallery.setCurrentIndex(self.gallery.findData(self.guide_name))
+            self.cue.clear()
+            self.words.clear()
+        self.method.setCurrentIndex(self.method.findData(None if self.query.get("suggest") else "suggest"))
+        self.mode()
+
+    def guidance(self, result):
+        name = self.query["name"] or self.last_name or self.query["cue"]
+        count = self.counts.get(name, 0)
+        self.switch.setVisible(bool(count))
+        if not count:
+            self.progress.setToolTip("")
+            self.progress.setText("先选 3–5 张不同外观的参考图")
+            self.advice.setText("正脸、侧脸、换装各挑一张。左上角选已有角色，可优先核对难区分的画面。")
+            return
+        self.guide_name = name
+        suggest = self.query.get("suggest")
+        self.switch.setText("找相似图" if suggest else "优先补图")
+        self.switch.setToolTip("切换查找方式" if self.query["name"] else "清空称呼和画面词，在当前集数和时段内补图")
+        use = result.get("reference_use", {})
+        head = use.get("head")
+        groups = use.get("groups", head)
+        short = name if len(name) <= 18 else name[:17] + "…"
+        title = f"{short}  ·  已标 {count} 张"
+        if head is not None:
+            title += f"  ·  头部可用 {head} 张"
+        if "groups" in use:
+            title += f"  ·  外观约 {groups} 组"
+        self.progress.setToolTip("按头部特征粗略合并非常相似的参考图。组数只提示重复程度，不能判定姿势或识别率。所有可用原图仍参与比对。")
+        if head == 0:
+            advice = "先标一张清晰的头部图。若只标到衣服，请检查金圈位置和角色索引。"
+        elif use.get("check_angles"):
+            advice = "有参考图和其余图片差别很大。先在「角色参考」核对是否混入了别人。"
+        elif suggest and not self.items:
+            advice = "当前范围内没有更多建议，可以先停。需要找已有外观时点「找相似图」。"
+        elif groups is not None and groups < 3 and head >= 5:
+            advice = "相似外观已经够了。若还有漏找，只补没见过的侧脸、遮挡或换装。"
+        elif (groups if groups is not None else count) < 3:
+            advice = "起步可选 3–5 张不同外观。试试侧脸、戴帽或换装，跳过重复正脸。"
+        elif suggest and not any(row.get("gain") for row in self.items):
+            advice = "这批暂未发现能多找其他记录的候选，可以先停。有明显不同的造型再补。"
+        elif count >= 5:
+            advice = "可以先停。若还有漏找，只补 1–2 张能确认的新角度或新造型。"
+        else:
+            advice = "已有起步参考。先试「找相似图」，漏掉哪种外观再补哪种，不必逐张确认。"
+        self.progress.setText(title)
+        self.advice.setText(advice)
 
     def search(self):
         if not self.go.isEnabled():
@@ -178,6 +240,7 @@ class PortraitBrowser(QDialog):
             params[method] = True
         if self.query != params:
             self.name.setCurrentText(name or "")
+            self.last_name = None
         self.query = params
         self.batches.clear()
         self.continuous = bool(name or cue or words)
@@ -215,6 +278,7 @@ class PortraitBrowser(QDialog):
         self.items, self.pictures = [], []
         self.preview(-1)
         self.update_count()
+        self.switch.setEnabled(False)
         self.back.setEnabled(False)
         self.next.setEnabled(False)
         self.status.clear()
@@ -224,6 +288,12 @@ class PortraitBrowser(QDialog):
             params["seen"] = frozenset().union(*self.batches)
         self.offset = offset
         self.status.setText("正在查找已保存的图片…")
+        if params["name"]:
+            self.progress.setText("正在比对角色参考图…")
+            self.advice.setText("只使用当前观看范围内可见的标记。")
+        else:
+            self.guidance({})
+        self.switch.hide()
         controls = (self.go, self.gallery, self.cue, self.bilingual, self.words)
         for control in (*controls, self.method):
             control.setEnabled(False)
@@ -250,11 +320,12 @@ class PortraitBrowser(QDialog):
             icon = QIcon(pix)
             if pictures:
                 icon.addPixmap(pix, QIcon.Selected)
-            title = f'{row["episode"]} · {lib.stamp(row["at"])[:-4]}'
+            title = PRIORITIES.get(row.get("priority"), f'{row["episode"]} · {lib.stamp(row["at"])[:-4]}')
             if row.get("gain"):
                 title += f'  +{row["gain"]}'
             entry = QListWidgetItem(icon, title)
-            entry.setToolTip(row.get("reason") or HINTS.get(row["status"], "待确认"))
+            hint = row.get("reason") or HINTS.get(row["status"], "待确认")
+            entry.setToolTip(f'第 {row["episode"]} 集 · {lib.stamp(row["at"])}\n{hint}')
             if pictures:
                 entry.setCheckState(Qt.Unchecked)
             else:
@@ -276,6 +347,8 @@ class PortraitBrowser(QDialog):
             text = "没有可用参考。请在清晰的头部内标记，并检查参考图是否已建立索引。"
         elif not self.items and self.batches:
             text = "本轮已看完。点「查找」重新查看跳过的候选，或换个称呼继续。"
+        elif not self.items and self.query.get("suggest"):
+            text = "当前条件下没有需要优先补的候选。"
         elif not self.items:
             text += "。没有匹配，可去掉检索词或换一张参考图。"
         elif not all(self.pictures):
@@ -298,6 +371,7 @@ class PortraitBrowser(QDialog):
         if self.continuous and self.items:
             text = f"第 {len(self.batches) + 1} 批  ·  " + text
         self.status.setText(text)
+        self.guidance(result)
         self.update_count()
 
     def preview(self, i):
@@ -314,7 +388,7 @@ class PortraitBrowser(QDialog):
             row = self.items[i]
             self.photo.image.loadFromData(self.pictures[i][0])
             self.photo.point = row["point"]
-            hint = HINTS.get(row["status"], "待确认")
+            hint = PRIORITIES.get(row.get("priority"), HINTS.get(row["status"], "待确认"))
             guide = row.get("reason") or ""
             if row.get("gain"):
                 hint += f' · 预计可多查 {row["gain"]} 条'
@@ -388,6 +462,7 @@ class PortraitBrowser(QDialog):
 
     def update_count(self):
         n, rejected = len(self.checked()), len(self.pending())
+        self.switch.setEnabled(self.go.isEnabled() and not (n or rejected))
         if self.continuous:
             self.back.setEnabled(bool(self.batches) and not (n or rejected))
             self.next.setEnabled(bool(self.items) and not (n or rejected))
@@ -437,6 +512,9 @@ class PortraitBrowser(QDialog):
             self.update_count()
             error(self, f"已保存 {saved} 张，其余未保存。{exc}")
             return
+        if checked:
+            self.last_name = name
+            self.counts[name] = len(user.gallery(self.page.db, self.scope, name).get(name, ()))
         if self.continuous:
             self.name.setCurrentText(name)
             self.turn(1)

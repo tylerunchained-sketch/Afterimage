@@ -128,6 +128,33 @@ class SearchTests(SyntheticLibrary):
         user.withdraw(self.db, self.scope, self.refs[0], mark["key"])
         self.assertEqual(self.find()["references"], 1)
 
+    def test_guided_review_surfaces_close_calls_without_promoting_them(self):
+        self.build([[region()], [region(0.)], [], [region(.71)], [region(.99)], []])
+        self.mark()
+        user.mark(self.db, self.early, self.refs[0], "牛", 1., .3, .3)
+        before = list(self.db.iterdump())
+        easy, = self.find(episodes=[2])["items"]
+        self.assertEqual(easy["pick"], 2)
+        extra, = self.find(episodes=[2], suggest=True)["items"]
+        self.assertEqual((extra["pick"], extra["priority"]), (1, "conflict"))
+        self.assertIn("另一个", extra["reason"])
+        self.assertEqual(list(self.db.iterdump()), before)
+        self.assertFalse(self.find(self.early, suggest=True)["items"])
+        self.mark(episode=2, exclude=True)
+        self.assertFalse(self.find(episodes=[2], suggest=True)["items"])
+
+    def test_close_locations_and_distinct_reference_counts(self):
+        self.build([[region()], [region(.99)], [region(.52)], [region(.42), region(.41, OTHER)], [], []])
+        self.mark()
+        self.mark(1)
+        page = self.find(suggest=True)
+        self.assertEqual((page["reference_use"]["head"], page["reference_use"]["groups"]), (2, 1))
+        question, = page["items"]
+        self.assertEqual(question["priority"], "conflict")
+        self.assertIn("两处", question["reason"])
+        self.mark(2)
+        self.assertEqual(self.find(suggest=True)["reference_use"]["groups"], 2)
+
     def test_suggestion_counts_other_records_not_nearly_identical_frames(self):
         self.build([[region()], [region(.34)], [region(.99, axis=2)],
                     [region(.22)], [region(.21)], [region(.23)]])

@@ -124,6 +124,7 @@ class FeedbackUI(Stills):
         dlg.cue.setText("小鹿")
         dlg.words.setText("帽子")
         dlg.mode()
+        self.assertTrue(self.find.call_args.kwargs["suggest"])
         for mode in ("suggest", "leads", "wider", None):
             dlg.grid.item(1).setCheckState(Qt.Checked)
             dlg.method.setCurrentIndex(dlg.method.findData(mode))
@@ -144,6 +145,18 @@ class FeedbackUI(Stills):
         dlg.mode()
         self.assertFalse(dlg.method.isEnabled())
         self.assertFalse(dlg.name.currentText())
+
+    def test_guide_recommends_a_pause_and_surfaces_repeated_looks(self):
+        dlg = self.show(portrait_view.PortraitBrowser(self.page))
+        dlg.counts["鹿"] = 18
+        dlg.query = {"name": "鹿", "suggest": True}
+        dlg.guidance({"reference_use": {"head": 18, "groups": 6}})
+        self.assertIn("可以先停", dlg.advice.text())
+        self.assertIn("外观约 6 组", dlg.progress.text())
+        dlg.guidance({"reference_use": {"head": 18, "groups": 1}})
+        self.assertIn("相似外观已经够了", dlg.advice.text())
+        dlg.guidance({"reference_use": {"head": 0, "unused": 18}})
+        self.assertIn("头部", dlg.advice.text())
 
     def test_exclude_adjusted_point_only_then_withdraw_via_separate_gallery(self):
         dlg = self.show(portrait_view.PortraitBrowser(self.page))
