@@ -6,6 +6,7 @@ from io import BytesIO
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QLineEdit,
@@ -68,6 +69,10 @@ class PortraitBrowser(QDialog):
         self.name.setMaximumWidth(230)
         self.cue = QLineEdit()
         self.cue.setPlaceholderText("字幕中的称呼")
+        self.cue.setToolTip("查找称呼出现前后 4 秒的画面。被叫到的人可能在画外。")
+        self.bilingual = QCheckBox("双语匹配")
+        self.bilingual.setChecked(True)
+        self.bilingual.setToolTip("用当前范围内同时出现的中日字幕找日文原字。取消勾选后点查找，仅查输入的称呼。")
         self.words = QLineEdit()
         self.words.setPlaceholderText("动作或画面特征")
         for control in (self.cue, self.words):
@@ -105,7 +110,7 @@ class PortraitBrowser(QDialog):
         self.reject_one = button("排除这张", self.toggle_negative, "link")
         self.reject_one.setToolTip("将当前金圈列入待排除，和勾选的参考一起保存。再点一次取消。")
         self.note = label("点击大图可调整金圈并勾选。没把握就留空，换页前请先保存。", "small", True)
-        filters = box(self.gallery, self.method, self.cue, self.words, self.go)
+        filters = box(self.gallery, self.method, self.cue, self.bilingual, self.words, self.go)
         self.build = button("补建角色索引…", self.backfill)
         left = panel(box(label("候选画面", "h2"), self.build, None, self.back, self.next), self.grid, self.status, margin=12)
         right = panel(box(label("核对位置", "h2"), None, self.reject_one, self.open), self.photo, self.caption,
@@ -164,6 +169,7 @@ class PortraitBrowser(QDialog):
         self.back.setEnabled(False)
         self.next.setEnabled(False)
         self.status.clear()
+        self.status.setToolTip("")
         try:
             filters = self.page.time_filters()
         except ValueError as exc:
@@ -171,12 +177,12 @@ class PortraitBrowser(QDialog):
             return
         name = self.gallery.currentData()
         params = {**filters, "offset": offset, "name": name, "cue": self.cue.text().strip() or None,
-                  "words": self.words.text().strip() or None}
+                  "exact_cue": not self.bilingual.isChecked(), "words": self.words.text().strip() or None}
         if name and (method := self.method.currentData()):
             params[method] = True
         self.offset = offset
         self.status.setText("正在查找已保存的图片…")
-        controls = (self.go, self.gallery, self.cue, self.words)
+        controls = (self.go, self.gallery, self.cue, self.bilingual, self.words)
         for control in (*controls, self.method):
             control.setEnabled(False)
         home, scope = self.home, self.scope
@@ -239,6 +245,11 @@ class PortraitBrowser(QDialog):
                      f'未匹配 {use["unused"]} 张。')
             if use.get("check_angles"):
                 text += "有角度差别很大，可在「角色参考」核对位置。"
+        if match := result.get("cue_match"):
+            example = match["example"]
+            text = f'同时查找「{match["term"]}」 · {match["pairs"]} 处双语字幕对应（悬停查看原文）\n' + text
+            self.status.setToolTip(f'第 {example["episode"]} 集  ·  {lib.stamp(example["start"])}\n'
+                                   f'{example["source"]}\n{example["target"]}')
         self.status.setText(text)
         self.update_count()
 
@@ -268,6 +279,8 @@ class PortraitBrowser(QDialog):
                 guide = "保存时将排除金圈所指位置。重新勾选会改为确认。"
             if subtitle := row.get("subtitle"):
                 source = "听写" if subtitle.get("source") == "asr" else "字幕"
+                if term := subtitle.get("matched_term"):
+                    source += f"「{term}」"
                 text = subtitle["text"]
                 guide += ("\n" if guide else "") + f"附近{source}可能指向画外  ·  " + (
                     text[:40] + "…" if len(text) > 40 else text)

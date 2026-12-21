@@ -142,7 +142,8 @@ def parser():
         action.add_argument("--from", dest="start", type=lib.seconds, default=0.)
         action.add_argument("--to", dest="end", type=lib.seconds)
     photos.add_argument("--name", help="只用当前可见且已确认的这个名字找相似画面")
-    photos.add_argument("--cue", help="找含此称呼的字幕前后几秒，不能据此认定身份")
+    photos.add_argument("--cue", help="找字幕称呼附近的画面，自动对照双语字幕中的日文写法")
+    photos.add_argument("--exact-cue", action="store_true", help="仅查输入的称呼，不扩展日文写法")
     photos.add_argument("--words", help="按画面描述和动作线索进一步筛选并排序")
     purpose = photos.add_mutually_exclusive_group()
     purpose.add_argument("--scan", action="store_true", help="配合 --name 和 --words，在一页短摘录中兼查人物和动作漏项")
@@ -303,7 +304,7 @@ def read(db, a):
         return user.gallery(db, scope, a.name, excluded=a.excluded)
     if c == "portraits":
         from . import portraits
-        return portraits.find(db, scope, name=a.name, cue=a.cue, kind=a.kind, words=a.words,
+        return portraits.find(db, scope, name=a.name, cue=a.cue, exact_cue=a.exact_cue, kind=a.kind, words=a.words,
                               wider=a.wider, suggest=a.suggest, leads=a.leads, all_frames=a.all_frames, scan=a.scan,
                               limit=a.limit, offset=a.offset,
                               out=a.out, neighbors=a.neighbors, episodes=a.episodes, start=a.start, end=a.end)

@@ -193,6 +193,60 @@ class PortraitTests(SyntheticLibrary):
         user.withdraw(self.db, self.scope, self.first, mark["key"])
         self.assertEqual(self.cli("--name", "小鹿", "--episodes", "2")["items"][0]["episode"], 2)
 
+    def subtitles(self, mid, lines, kind="text"):
+        version = lib.key("subtitles", mid)
+        self.db.execute("INSERT INTO runs(version,media,layer,provenance) VALUES(?,?,'subtitles',?)",
+                        (version, mid, lib.pack({"kind": kind})))
+        self.db.execute("UPDATE jobs SET version=? WHERE media=? AND layer='subtitles'", (version, mid))
+        for n, (start, style, text) in enumerate(lines):
+            self.db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
+                            (version, n, start, start + .5, text, lib.pack({"raw": text, "style": style})))
+        return version
+
+    def test_bilingual_cues_expand_only_from_visible_subtitle_pairs(self):
+        self.build()
+        first = self.subtitles(self.one, [(0, "Text - CN", "小枫你来了"), (0, "Text - JP", "小楓が来た"),
+                                          (2, "Text - CN", "等等，小枫"), (2, "Text - JP", "待って、小楓さん")])
+        second = self.subtitles(self.two, [(0, "JP", "小楓がいたよ")])
+        before = list(self.db.iterdump())
+        result = self.cli("--cue", "小枫")
+        match = result["cue_match"]
+        self.assertEqual((match["term"], match["pairs"]), ("小楓", 2))
+        self.assertEqual(match["example"]["refs"], [first+"/0", first+"/1"])
+        extra = [r["subtitle"] for r in result["items"] if r["episode"] == 2]
+        self.assertTrue(extra)
+        self.assertEqual({(r["matched_term"], r["ref"]) for r in extra}, {("小楓", second+"/0")})
+        self.assertTrue(all("matched_term" not in r["subtitle"] for r in result["items"] if r["episode"] == 1))
+        exact = self.cli("--cue", "小枫", "--exact-cue")
+        self.assertNotIn("cue_match", exact)
+        self.assertEqual({x["episode"] for x in exact["items"]}, {1})
+        self.assertNotIn("cue_match", self.cli("--cue", "小枫", through="1@2"))
+        self.assertNotIn("cue_match", self.cli("--cue", "小枫", "--from", "1"))
+        self.assertNotIn("cue_match", self.cli("--cue", "小枫", "--to", "2"))
+        self.assertFalse(self.cli("--cue", "小枫", "--episodes", "2")["items"])
+        self.assertEqual(before, list(self.db.iterdump()))
+
+    def test_inline_cues_use_verbatim_kana_and_never_expand_asr(self):
+        self.build()
+        self.subtitles(self.one, [(0, "", "小白在吗\nシロはいる？"), (1, "", "早安小白\nおはようシロ")])
+        self.subtitles(self.two, [(0, "", "シロ")], kind="asr")
+        result = self.cli("--cue", "小白")
+        self.assertEqual(result["cue_match"]["term"], "シロ")
+        self.assertEqual({x["episode"] for x in result["items"]}, {1})
+        self.assertTrue(self.cli("--cue", "シロ", "--episodes", "2")["items"])
+
+    def test_bilingual_cues_reject_tied_names_and_unrelated_tracks(self):
+        self.subtitles(self.one, [(0, "CN", "小枫在吗"), (0, "JP", "小楓と楓子がいる？"),
+                                  (1, "CN", "等等小枫"), (1, "JP", "小楓と楓子を待って"),
+                                  (2, "CN", "小枫你在哪")])
+        self.subtitles(self.two, [(2, "JP", "小楓はどこ？")])
+        self.assertNotIn("cue_match", self.cli("--cue", "小枫"))
+
+    def test_repeated_subtitle_does_not_count_as_independent_support(self):
+        self.subtitles(self.one, [(0, "CN", "小枫在吗"), (0, "JP", "小楓がいる？"),
+                                  (1, "CN", "小枫呢"), (1, "JP", "小楓がいる？")])
+        self.assertNotIn("cue_match", self.cli("--cue", "小枫"))
+
     def test_subtitle_cues_stay_local_and_do_not_imply_a_speaker(self):
         self.build()
         version = lib.key("test")

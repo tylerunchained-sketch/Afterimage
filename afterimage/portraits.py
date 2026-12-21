@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import library as lib
 from . import portrait_index as index
-from . import portrait_choices, portrait_match, reader
+from . import portrait_choices, portrait_match, reader, subtitle_names
 from .portrait_match import Hit, LEVELS
 from .observations import brief
 
@@ -29,19 +29,34 @@ def _excerpt(text, pick):
     return "record", brief(text)
 
 
-def _cues(db, scope, cue, filters):
+def _cues(db, scope, cue, filters, *, exact=False):
     # This ranks places to look. Even an apparent introduction may be off screen.
+    align = not exact and subtitle_names.can_align(cue)
+    rows = reader.query(db, scope, stream=True, layer="subtitles", notes=True,
+                        search=None if align else cue, **filters)
+    match = None
+    if align:
+        rows = list(rows)
+        match = subtitle_names.aligned_name(rows, cue)
     term = re.escape(cue)
+    if match:
+        term = f"(?:{term}|{re.escape(match['term'])})"
     introduction = re.compile(r"(?:我叫|我名叫|我的名字是|我是|\bmy name is\b|\bi am\b|\bi['’]m\b)\s*" + term, re.IGNORECASE)
     greeting = re.compile(r"(?:你好|早安|再见|再見|\bhi\b|\bhello\b|\bhey\b)[,，、!\s]*" + term, re.IGNORECASE)
     hits = defaultdict(list)
-    for item in reader.query(db, scope, stream=True, layer="subtitles", notes=True, search=cue, **filters):
-        if not item.get("gap") and cue.casefold() in item["text"].casefold():
-            evidence = {k: item[k] for k in ("ref", "start", "end", "source", "overlaps_edge") if k in item}
-            evidence["text"] = brief(item["text"])
-            boost = .6 if introduction.search(item["text"]) else .25 if greeting.search(item["text"]) else 0.
-            hits[item["id"]].append((evidence, boost))
-    return hits
+    for item in rows:
+        if item.get("gap"):
+            continue
+        direct = cue.casefold() in item["text"].casefold()
+        if not direct and not (match and item.get("source") == "text" and match["term"] in item["text"]):
+            continue
+        evidence = {k: item[k] for k in ("ref", "start", "end", "source", "overlaps_edge") if k in item}
+        evidence["text"] = brief(item["text"])
+        if not direct:
+            evidence["matched_term"] = match["term"]
+        boost = .6 if introduction.search(item["text"]) else .25 if greeting.search(item["text"]) else 0.
+        hits[item["id"]].append((evidence, boost))
+    return hits, match
 
 
 def _nearby(frame, cues):
@@ -49,7 +64,8 @@ def _nearby(frame, cues):
     for row, boost in cues.get(frame["id"], ()):
         distance = max(row["start"]-frame["at"], frame["at"]-row["end"], 0.)
         weight = (.35+boost)/(1+distance)
-        if distance <= 4 and weight > best:
+        prefer_direct = weight == best and match and "matched_term" in match and "matched_term" not in row
+        if distance <= 4 and (weight > best or prefer_direct):
             match, best = row, weight
     return match, best
 
@@ -214,7 +230,7 @@ def _scan(pictures, marks, name, records, start, end, offset, limit):
 
 def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., end=None, words=None, cue=None,
          limit=8, offset=0, wider=False, all_frames=False, out=None, suggest=False, leads=False, neighbors=False,
-         scan=False):
+         scan=False, exact_cue=False):
     if scan and (not name or not words or cue or wider or suggest or leads
                  or all_frames or out is not None or neighbors):
         raise ValueError("--scan 需要 --name 和 --words，只返回短摘录。查字幕、补图或制作图片请分开执行。")
@@ -230,7 +246,7 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
         db, scope, kind, marks, filters, motion=bool(name), name=name)
     if name:
         portrait_match.compare(pictures, positive, negative, name)
-    cues = _cues(db, scope, cue, filters) if cue else {}
+    cues, alignment = _cues(db, scope, cue, filters, exact=exact_cue) if cue else ({}, None)
     ranks, word_hits = {}, []
     if words:
         from .cinema import find as shots
@@ -290,6 +306,8 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
         items.append(item)
     result = dict(items=items, next_offset=stop if len(best) > stop else None, **counts,
                   notice="只供定位。外观称呼可能仍指同一人，未命中不能证明缺席。摘录可能跨图，须核对动作主体与切镜。字幕可能指向画外。")
+    if alignment:
+        result["cue_match"] = alignment
     if name:
         result["references"] = len(refs.get(name, ()))
         result["reference_use"] = portrait_match.reference_use(name, marks, refs, positive)

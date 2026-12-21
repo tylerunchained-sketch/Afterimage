@@ -248,6 +248,41 @@ class ReviewUI(SyntheticLibrary):
             self.assertEqual(len(user.gallery(self.db, p.scope)["晴"]), 2)
             self.assertEqual(lib.get(self.db, "intent"), "")
 
+    def test_portrait_cue_shows_original_pair_without_filling_a_name(self):
+        from afterimage import portrait_index, portrait_view
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            result = work()
+            finished()
+            success(result)
+
+        p = self.page
+        mid = p.selected["id"]
+        portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))
+        version = lib.key("paired")
+        self.db.execute("INSERT INTO runs(version,media,layer,provenance) VALUES(?,?,'subtitles',?)",
+                        (version, mid, lib.pack({"kind": "text"})))
+        self.db.execute("UPDATE jobs SET version=? WHERE media=? AND layer='subtitles'", (version, mid))
+        for n, text in enumerate(("小枫你来了\n小楓が来た", "等等小枫\n待って小楓さん", "小楓は？")):
+            self.db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
+                            (version, n, n, n+.5, text, lib.pack({"raw": text})))
+        with patch.object(portrait_view, "background", immediate):
+            dlg = portrait_view.PortraitBrowser(p)
+            dlg.cue.setText("小枫")
+            dlg.go.click()
+            self.assertIn("小楓", dlg.status.text())
+            self.assertIn("小楓が来た", dlg.status.toolTip())
+            self.assertIn("小枫你来了", dlg.status.toolTip())
+            self.assertFalse(dlg.name.currentText() or dlg.checked())
+            self.assertTrue(any("matched_term" in i["subtitle"] for i in dlg.items))
+            dlg.bilingual.setChecked(False)
+            dlg.go.click()
+            self.assertFalse(dlg.status.toolTip())
+            self.assertTrue(all("matched_term" not in i["subtitle"] for i in dlg.items))
+            self.assertFalse(user.gallery(self.db, p.scope))
+            dlg.reject()
+
     def test_portrait_browser_discards_stale_progress(self):
         from afterimage import portrait_view
         with patch.object(portrait_view, "background") as load:
