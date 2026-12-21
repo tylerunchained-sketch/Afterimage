@@ -279,6 +279,20 @@ class PortraitTests(SyntheticLibrary):
         self.assertNotIn("小鹿", item["text"])
         self.assertFalse(self.cli(command="cast"))
 
+    def test_session_skip_does_not_hide_references_or_repeat_identical_crops(self):
+        self.build([[region()]] * 6)
+        self.mark()
+        seen = set()
+        for _ in range(3):
+            result = portraits.find(self.db, self.scope, name="小鹿", episodes=[2], seen=seen)
+            self.assertEqual(result["references"], 1)
+            row, = result["items"]
+            self.assertNotIn(row["_candidate"], seen)
+            seen.add(row["_candidate"])
+        self.assertFalse(portraits.find(self.db, self.scope, name="小鹿", episodes=[2], seen=seen)["items"])
+        fresh, = self.cli("--name", "小鹿", "--episodes", "2")["items"]
+        self.assertNotIn("_candidate", fresh)
+
     def test_pagination_preserves_order_and_board_never_overwrites(self):
         self.build()
         page = self.cli("--limit", "2")

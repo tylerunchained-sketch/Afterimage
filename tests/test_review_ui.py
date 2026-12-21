@@ -283,6 +283,69 @@ class ReviewUI(SyntheticLibrary):
             self.assertFalse(user.gallery(self.db, p.scope))
             dlg.reject()
 
+    def test_confirm_and_skip_advance_through_distinct_portrait_batches(self):
+        from afterimage import portrait_index, portrait_view
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            result = work()
+            finished()
+            success(result)
+
+        p = self.page
+        mid = p.selected["id"]
+        faces = [region(), region(left=.6, right=.9)]
+        portrait_index.build(self.db, p.scope, "live", lambda: Fake([faces] * 3))
+        version = lib.key("calls")
+        self.db.execute("INSERT INTO runs(version,media,layer,provenance) VALUES(?,?,'subtitles',?)",
+                        (version, mid, lib.pack({"kind": "text"})))
+        self.db.execute("UPDATE jobs SET version=? WHERE media=? AND layer='subtitles'", (version, mid))
+        self.db.execute("INSERT INTO notes VALUES(?,0,0,1,'小枫和小雪',?)", (version, lib.pack({"raw": "小枫和小雪"})))
+        with patch.object(portrait_view, "background", immediate), patch.object(portrait_view, "PAGE", 2):
+            dlg = portrait_view.PortraitBrowser(p)
+            dlg.cue.setText("小枫")
+            dlg.go.click()
+
+            def keys():
+                return {(i["at"], tuple(i["box"])) for i in dlg.items}
+
+            first = keys()
+            self.assertEqual(len(first), 2)
+            dlg.grid.item(0).setCheckState(Qt.Checked)
+            self.assertFalse(dlg.next.isEnabled())
+            dlg.name.setCurrentText("枫")
+            dlg.visible_from.setText("1")
+            dlg.save.click()
+            second = keys()
+            self.assertEqual(dlg.name.currentText(), "枫")
+            self.assertEqual(dlg.visible_from.text(), "1")
+            self.assertFalse(dlg.checked())
+            self.assertEqual(len(second), 2)
+            self.assertFalse(first & second)
+            dlg.next.click()
+            third = keys()
+            self.assertEqual(len(first | second | third), 6)
+            self.assertEqual(dlg.name.currentText(), "枫")
+            dlg.back.click()
+            self.assertEqual(keys(), second)
+            dlg.next.click()
+            self.assertEqual(keys(), third)
+            dlg.grid.item(0).setCheckState(Qt.Checked)
+            dlg.save.click()
+            self.assertFalse(dlg.items)
+            self.assertIn("本轮已看完", dlg.status.text())
+            self.assertFalse(dlg.next.isEnabled())
+            self.assertEqual(len(user.gallery(self.db, p.scope)["枫"]), 2)
+            self.assertEqual(user.gallery(self.db, p.scope, excluded=True), {})
+            dlg.go.click()
+            self.assertTrue(keys() <= first | second | third)
+            self.assertTrue(keys())
+            dlg.cue.setText("小雪")
+            dlg.go.click()
+            self.assertFalse(dlg.name.currentText())
+            self.assertFalse(dlg.batches)
+            dlg.reject()
+
     def test_portrait_browser_discards_stale_progress(self):
         from afterimage import portrait_view
         with patch.object(portrait_view, "background") as load:

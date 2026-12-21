@@ -100,6 +100,8 @@ class FeedbackUI(Stills):
         rows = [dict(common, pick=1, at=0., status="suggestion", gain=3, reason="角度不同"),
                 dict(common, pick=2, at=1., status="appearance"),
                 dict(common, pick=3, at=2., status="continuity", reason="附近画面")]
+        for row in rows:
+            row["_candidate"] = (self.mid, row["at"], tuple(row["box"]))
         self.find.return_value = dict(items=rows, frames=3, indexed=3, damaged=0, next_offset=None)
 
     def show(self, dlg):
@@ -275,5 +277,6 @@ class FeedbackUI(Stills):
         with patch.object(portrait_view, "confirm_exclusion", return_value=True), patch.object(portrait_view, "error"):
             dlg.save.click()
         self.assertEqual(dlg.pending(), [1])
+        self.assertFalse(dlg.batches)
         self.assertEqual(dlg.reject_one.text(), "排除这张")
         self.assertNotIn("待排除", dlg.caption.text())

@@ -228,9 +228,15 @@ def _scan(pictures, marks, name, records, start, end, offset, limit):
                        "lead 是弱线索，unresolved 仅匹配画面词。没认出不代表缺席。用 board 核对主体。")
 
 
+def _candidate_key(hit):
+    # A still can recur in a review. Keep different faces in that still distinct.
+    frame = hit.view.frame
+    return frame["id"], frame["file"], tuple(round(float(v), 6) for v in hit.region[:4])
+
+
 def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., end=None, words=None, cue=None,
          limit=8, offset=0, wider=False, all_frames=False, out=None, suggest=False, leads=False, neighbors=False,
-         scan=False, exact_cue=False):
+         scan=False, exact_cue=False, seen=None):
     if scan and (not name or not words or cue or wider or suggest or leads
                  or all_frames or out is not None or neighbors):
         raise ValueError("--scan 需要 --name 和 --words，只返回短摘录。查字幕、补图或制作图片请分开执行。")
@@ -265,11 +271,19 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
         nearby, weight = _nearby(frame, cues) if cue else (None, 0.)
         if cue and not nearby:
             continue
+        # Filter only the output candidates. Earlier frames still provide references,
+        # motion anchors and evidence for scoring the remaining pictures.
+        if seen is not None:
+            candidate = _candidate_key(hit)
+            if candidate in seen:
+                continue
         relevance = weight + (.35/(1+ranks[ref]/4) if words else 0.)
         # Cue and word relevance come first when explicitly requested. Motion
         # scores and face cosine values must never compete on a common scale.
         rank = (relevance, _priority(hit), score) if name and not suggest else score + relevance
         key = ref if name and not all_frames else (ref, frame["at"], hit.view.mode, hit.i)
+        if seen is not None and not name:
+            key = candidate
         if key not in best or rank > best[key][0]:
             best[key] = (rank, hit, nearby)
     stop = offset + limit
@@ -288,6 +302,8 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
         item = {"ref": frame["ref"], "id": frame["id"], "episode": frame["ep"], "at": frame["at"],
                 "pick": pick, "point": point, "box": box, "kind": mode, "status": hit.status,
                 "excerpt": excerpt, "text": text}
+        if seen is not None:
+            item["_candidate"] = _candidate_key(hit)
         if record.get("flags"):
             item["flags"] = record["flags"]
         if "user_check" in record:
@@ -341,15 +357,18 @@ def find(db, scope, *, name=None, kind=None, episodes=(), mid=None, start=0., en
     return result
 
 
-def picture(db, scope, item):
+def picture_bytes(db, scope, item):
     """Resolve again at display time. A missing or replaced disk cannot supply a new reference."""
     record = reader.visual_record(db, scope, item["ref"])
     frame = db.execute("SELECT file FROM frames WHERE version=? AND n=? AND at=?",
                        (*reader._ref(item["ref"]), item["at"])).fetchone()
     if not frame or record["id"] != item["id"] or record["episode"] != item["episode"]:
         raise ValueError(reader.UNAVAILABLE)
-    data = index.image_bytes(db, {"id": record["id"], "file": frame["file"]})
-    return Image.open(BytesIO(data)).convert("RGB")
+    return index.image_bytes(db, {"id": record["id"], "file": frame["file"]})
+
+
+def picture(db, scope, item):
+    return Image.open(BytesIO(picture_bytes(db, scope, item))).convert("RGB")
 
 
 def _cells(db, scope, items, neighbors, start, end):
