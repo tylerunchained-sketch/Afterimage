@@ -5,6 +5,9 @@ description: 操作 Afterimage 本地影视资料库和预处理队列。讨论�
 
 # Afterimage
 
+Skill 版本 `beefc1947e30`
+这份正文可直接使用，无需再读取同版 Skill。独立使用时，想核对已接入的程序是否更新，可运行 `skill --known 已读版本号`，同版只返回确认。仅有技能名称或简介时先加载正文。通过宿主工具接入时遵守它提供的参数和权限。
+
 从项目根目录调用 `./Afterimage.cmd`。Windows 解压版可直接调用同目录的 `Afterimage-CLI.exe`，示例参数通用。`Afterimage.exe` 是桌面入口。源码版也可用已安装该包的 `python -m afterimage`。可从任意工作目录用启动器的绝对路径。若此 Skill 单独复制到别处，从用户指定的安装目录、PATH 或现有项目定位启动器。全局选项 `--home <目录>` 写在子命令前。输出是 UTF-8 JSON。读资料不用打开桌面或加载模型。
 
 ## 先确定可见范围

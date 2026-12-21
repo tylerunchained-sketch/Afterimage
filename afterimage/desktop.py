@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 import threading
-from pathlib import Path
 
 from PySide6.QtCore import QTimer, QSize
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame, QMainWindow, QMenu,
@@ -212,19 +211,14 @@ class Window(QMainWindow):
         self.guide.activateWindow()
 
     def agent_guide(self):
-        frozen = getattr(sys, "frozen", False)
-        root = Path(sys.executable).parent if frozen else Path(__file__).resolve().parent.parent
-        skill = root / "skills" / "afterimage" / "SKILL.md"
-        launcher = root / ("Afterimage-CLI.exe" if frozen else "Afterimage.cmd")
+        from .skill import agent_prompt
         dialog = QDialog(self)
         dialog.setWindowTitle("接入本地 Agent")
-        dialog.resize(590, 360)
-        prompt = (f"请阅读本机的 {skill}，用以下启动器操作 Afterimage：\n"
-                  f'& "{launcher}" --home "{self.home}"\n'
-                  "讨论作品之前，以本次对话明确给出的观看进度为准，未提供时先问我。")
+        dialog.resize(620, 440)
+        prompt = agent_prompt(self.home)
         body = QPlainTextEdit(prompt)
         body.setReadOnly(True)
-        caption = label("以下路径已按本机安装位置和当前资料库自动生成。把指引交给可信的本地 Agent。查已有资料时可关闭面板和模型。", "muted", True)
+        caption = label("把指引交给可信的本地 Agent 即可，无需另装软件。已读过同版 Skill 的 Agent 可以直接使用。查已有资料时可关闭面板和模型。", "muted", True)
 
         def copy():
             QApplication.clipboard().setText(prompt)

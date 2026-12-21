@@ -29,6 +29,9 @@ def verify(folder, work):
     assert cli("doctor")["version"] == __version__
     if not (folder / "skills/afterimage/SKILL.md").is_file():
         raise FileNotFoundError("Missing Agent instructions")
+    revision = cli("skill", "--info")["revision"]
+    assert cli("skill", "--known", revision) == dict(name="afterimage", revision=revision, unchanged=True)
+    assert cli("skill")["skill"] == (folder / "skills/afterimage/SKILL.md").read_text("utf-8-sig")
     db = home / "catalog.sqlite3"
     assert not db.exists()
     with sp.Popen([folder / "Afterimage.exe"], cwd=work, env=env) as process:

@@ -32,6 +32,9 @@ def parser():
         return p
 
     cmd("gui", "打开桌面面板")
+    p = cmd("skill", "读取随附的 Agent Skill，无需打开资料库")
+    p.add_argument("--info", action="store_true", help="只查看名称和正文版本")
+    p.add_argument("--known", help="已读的正文版本，相同时不重复返回正文")
     cmd("doctor", "检查本地环境和模型设置，不加载模型")
     p = cmd("models", "校验配置。传入 --apply 后保存为本资料库设置")
     p.add_argument("file", type=Path, nargs="?")
@@ -362,6 +365,9 @@ def read(db, a):
 
 
 def execute(a):
+    if a.command == "skill":
+        from .skill import document
+        return document(info=a.info, known=a.known)
     home, c = a.home.resolve(), a.command
     if c in (None, "gui"):
         from .desktop import launch
