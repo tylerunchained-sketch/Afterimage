@@ -23,7 +23,7 @@ def git(*args):
 def check_source(archive):
     names = archive.namelist()
     for name in names:
-        if name.endswith("/") or name == "docs/progress.png":
+        if name.endswith("/") or name in ("docs/progress.png", "docs/library.png", "docs/queue.png", "docs/board.png"):
             continue
         if name != "LICENSE" and not name.endswith((".md", ".py", ".yaml", ".cmd", ".spec",
                                                     ".txt", ".gitignore", ".gitattributes")):

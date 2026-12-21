@@ -41,6 +41,9 @@ build/
 *.jpeg
 *.png
 !/docs/progress.png
+!/docs/library.png
+!/docs/queue.png
+!/docs/board.png
 *.webp
 *.jsonl
 *.safetensors
