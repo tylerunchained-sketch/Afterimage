@@ -76,8 +76,11 @@ class QueueTests(SyntheticLibrary):
             self.assertEqual(state["ready"], [mid])
             self.assertEqual(self.db.execute("SELECT count(*) FROM portrait_cache").fetchone()[0], 12)
             launch.return_value.close.assert_called_once()
+            self.db.execute("UPDATE jobs SET elapsed=42 WHERE layer='portraits'")
             request.side_effect = first
-            self.assertFalse(worker.start(self.db, foreground=True)["failures"])
+            resumed = worker.start(self.db, foreground=True)
+            self.assertFalse(resumed["failures"])
+            self.assertGreaterEqual(resumed["items"][0]["stages"]["portraits"]["elapsed"], 42)
             self.assertEqual([len(c.args[1]) for c in request.call_args_list], [12, 5])
         self.assertEqual(before, list(self.db.execute("SELECT * FROM jobs WHERE layer!='portraits'")))
         self.assertFalse(runtime.busy(self.home, "engine"))

@@ -315,6 +315,7 @@ class Window(QMainWindow):
             self.timer.stop()
             self.tray.hide()
             self.library.stop_audio()
+        self.library.remember_through()
         self.leaving = True
         event.accept()
 

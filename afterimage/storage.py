@@ -393,6 +393,7 @@ def remove(db, title, ids, preview_id, *, backup=None, no_backup=False):
         lib.put(db, "last_removal", preview_id)
         for table in ("frames", "notes", "runs", "jobs", "media"):
             db.execute(f"DELETE FROM {table} WHERE {_where(table)}", (selection,))
+        lib.clear_unused_through(db, title)
         for entry in plan["entries"]:
             prefix = f'document/{entry["id"]}/'
             db.execute("DELETE FROM control WHERE name=? OR name GLOB ?", (f'place/{entry["id"]}', prefix + "*"))

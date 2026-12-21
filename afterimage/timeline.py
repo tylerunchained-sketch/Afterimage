@@ -1,6 +1,6 @@
 """Seek by page. Moving along the rail previews only times already inside the current scope."""
 from PySide6.QtCore import QPoint, QSignalBlocker, Qt
-from PySide6.QtWidgets import QSlider, QStyle, QStyleOptionSlider, QToolTip
+from PySide6.QtWidgets import QLabel, QSlider, QStyle, QStyleOptionSlider
 
 from .library import stamp
 
@@ -19,6 +19,10 @@ class Timeline(QSlider):
     def __init__(self, seek):
         super().__init__(Qt.Horizontal)
         self.pages = []
+        self.tip = QLabel(self)
+        self.tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.tip.setStyleSheet("background:#18283b; color:white; border-radius:5px; padding:5px 9px;")
+        self.tip.hide()
         self.setTracking(False)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -43,7 +47,7 @@ class Timeline(QSlider):
             self.setValue(index)
             self.setVisible(len(pages) > 1)
             self.setAccessibleDescription(clock_range(pages[index]) if pages else "")
-        QToolTip.hideText()
+        self.tip.hide()
 
     def _at(self, x):
         opt = QStyleOptionSlider()
@@ -58,8 +62,19 @@ class Timeline(QSlider):
         index = self._at(event.position().x())
         if self.isSliderDown():
             self.setSliderPosition(index)
-        pos = self.mapToGlobal(QPoint(round(event.position().x()), -50))
-        QToolTip.showText(pos, f"{clock_range(self.pages[index])}    {index+1} / {len(self.pages)} 页", self)
+        # Keep one overlay inside the window, clear of the pointer and native tooltip animations.
+        host = self.window()
+        if self.tip.parentWidget() is not host:
+            self.tip.setParent(host)
+        self.tip.setText(f"{clock_range(self.pages[index])}    {index+1} / {len(self.pages)} 页")
+        self.tip.adjustSize()
+        origin = self.mapTo(host, QPoint())
+        width = self.tip.width()
+        left = round(event.position().x()) - width // 2
+        x = origin.x() + max(0, min(left, self.width() - width))
+        self.tip.move(max(0, min(x, host.width() - width)), max(0, origin.y() - self.tip.height() - 4))
+        self.tip.show()
+        self.tip.raise_()
 
     def mouseMoveEvent(self, event):
         self._preview(event)
@@ -75,8 +90,12 @@ class Timeline(QSlider):
         if event.button() == Qt.LeftButton and self.isSliderDown():
             self.setSliderPosition(self._at(event.position().x()))
             self.setSliderDown(False)
-            QToolTip.hideText()
+            self.tip.hide()
 
     def leaveEvent(self, event):
-        QToolTip.hideText()
+        self.tip.hide()
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.tip.hide()
+        super().hideEvent(event)

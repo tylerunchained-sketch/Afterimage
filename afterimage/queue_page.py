@@ -13,6 +13,27 @@ COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "deferre
           "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3", "noted": "#8a95a3"}
 
 
+def duration_text(seconds):
+    if not seconds:
+        return "—"
+    if seconds < 1:
+        return "<1秒"
+    hours, rest = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes:02}:{seconds:02}"
+
+
+def timing(row):
+    stages = row["stages"]
+    total = duration_text(sum(stage["elapsed"] for stage in stages.values()))
+    parts = []
+    for key, stage in stages.items():
+        if stage["elapsed"] or stage["done"]:
+            value = duration_text(stage["elapsed"]) if stage["elapsed"] else "未计时"
+            parts.append(f"{progress.NAMES[key]} {value}")
+    return total, parts
+
+
 class QueuePage(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -50,8 +71,9 @@ class QueuePage(QWidget):
         warning.setStretch(0, 1)
         warning.setContentsMargins(15, 9, 12, 9)
         self.waiting.setLayout(warning)
-        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "角色索引", "总进度"],
-                          [0, 54, 60, 80, 92, 92, 88, 76], 50)
+        self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "角色索引", "总进度", "本集用时"],
+                          [0, 50, 54, 78, 82, 82, 82, 74, 88], 50)
+        self.view.horizontalHeaderItem(8).setToolTip("累计已记录的处理用时（分:秒或时:分:秒），不含排队和暂停。选中一行查看各步用时。")
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.itemSelectionChanged.connect(self.selected)
         self.view.cellDoubleClicked.connect(lambda *_: self.edit())
@@ -142,7 +164,8 @@ class QueuePage(QWidget):
             info.append("等待选择字幕处理方式，双击此行设置")
         if count:
             info.append("Shift 连选，Ctrl 多选，右键重试失败项")
-        self.detail.setText("   ·   ".join(info))
+        _, breakdown = timing(row)
+        self.detail.setText("   ·   ".join(info) + ("\n" + "   ·   ".join(breakdown) if breakdown else ""))
 
     def refresh(self, *_):
         status = worker.status(self.db, archived=self.archive.isChecked())
@@ -182,7 +205,8 @@ class QueuePage(QWidget):
         self.count.setText(f'{int(status["progress"] * 100)}%')
         self.progress.setValue(int(status["progress"] * 1000))
         total = len(queued)
-        headline = f"已完成 {done} / {total} 项" if total else "尚未加入影片"
+        queue_count = f"全队列已完成 {done}/{total} 个视频"
+        headline = queue_count if total else "尚未加入影片"
         activity = "按需处理，队列完成后自动释放自管模型。"
         self.steps.hide()
         if current and part in current["stages"]:
@@ -208,7 +232,7 @@ class QueuePage(QWidget):
             if part in ("visual", "audio") and stage["progress"] < 1:
                 estimate += "，可能新增复核"
             upcoming = "本集后续  " + " → ".join(later) if later else "本集当前为最后一步"
-            self.steps.setText(f"{upcoming}   ·   {estimate}   ·   已完成 {done}/{total} 项")
+            self.steps.setText(f"{upcoming}   ·   {estimate}   ·   {queue_count}")
             self.steps.show()
         if status["last_error"]:
             activity = status["last_error"][:140]
@@ -268,6 +292,8 @@ class QueuePage(QWidget):
                     text = f'{int(job["progress"]*100)}%'
                 cell(view, i, col, text, tip=job["error"] or f'已保存 {job["count"]} 条', color=COLORS[state])
             cell(view, i, 7, f"{int(100 * row['progress'])}%")
+            elapsed, breakdown = timing(row)
+            cell(view, i, 8, elapsed, tip="\n".join(breakdown) or "暂无计时记录")
         # Leave Qt's Shift anchor alone during ordinary progress updates.
         ids = [r["id"] for r in rows]
         if ids and not old_ids:

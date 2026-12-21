@@ -224,7 +224,7 @@ def status(db, *, archived=False):
                 extra["method"] = "legacy"
         row["jobs"].append({"job": job["id"], "layer": layer, "kind": kind, "state": state,
                             "review": bool(job["parent"]), "range": [lo, hi], "count": job["done"],
-                            "through": job["cursor"], "elapsed": round(job["elapsed"], 2),
+                            "through": job["cursor"], "elapsed": job["elapsed"],
                             "progress": progress.fraction(through, span, state in progress.FINISHED),
                             "version": job["version"], "error": job["error"], **extra})
     totals = progress.summarize(rows.values(), blocked)

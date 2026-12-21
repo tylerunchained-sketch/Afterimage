@@ -36,6 +36,28 @@ class DesktopTests(FilmCase):
                 self.fail("desktop condition timed out")
             time.sleep(.03)
 
+    def test_queue_count_and_per_episode_time(self):
+        mid = self.add(self.film("first.mkv"))
+        self.add(self.film("second.mkv"), ep=2)
+        self.db.execute("""UPDATE jobs SET state='done',elapsed=CASE layer WHEN 'visual' THEN 3600 ELSE 12 END,
+                           version=layer WHERE media=? AND layer!='subtitles'""", (mid,))
+        self.db.execute("""INSERT INTO jobs(media,layer,parent,lo,hi,reason,state,elapsed)
+                           VALUES(?,'visual','visual',0,1,'manual','done',50)""", (mid,))
+        window = self.panel()
+        page = window.queue
+        self.assertIn("全队列已完成 1/2 个视频", page.steps.text())
+        self.assertEqual(page.view.item(0, 8).text(), "1:01:02")
+        self.assertIn("画面首遍 1:00:00", page.detail.text())
+        self.assertIn("画面复核 00:50", page.detail.text())
+        self.assertIn("听取原声 00:12", page.detail.text())
+        self.assertEqual(page.view.item(1, 8).text(), "—")
+        page.view.selectRow(1)
+        self.assertNotIn("画面首遍", page.detail.text())
+        self.db.execute("UPDATE jobs SET state='done' WHERE state='pending'")
+        page.refresh()
+        self.assertIn("全队列已完成 2/2 个视频", page.summary.text())
+        self.assertIn("未计时", page.detail.text())
+
     def test_queue_shift_ctrl_and_right_click_retry(self):
         ids = [self.add(self.film(f"{ep}.mkv"), ep=ep) for ep in range(1, 5)]
         self.db.execute("UPDATE jobs SET state='failed',error='offline',cursor=2,done=1 WHERE layer!='subtitles'")

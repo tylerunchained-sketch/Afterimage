@@ -68,8 +68,7 @@ def summarize(rows, blocked):
                 continue
             stage["pending"] += 1
             if part == "subtitles":
-                # Plain subtitle imports are never timed by the model. Don't let an untimed
-                # sidecar block otherwise measured queue estimates or report a fictitious zero.
+                # Subtitle parsing time doesn't scale with film duration.
                 pending_text |= active
                 stage["eta"] = None
                 continue
@@ -94,7 +93,8 @@ def summarize(rows, blocked):
         row["stages"] = {k: stages[k] for k in ORDER if k in stages}
         for stage in row["stages"].values():
             stage["progress"] = fraction(stage.pop("covered"), stage.pop("weight"), stage["done"] == stage["total"])
-            stage["elapsed"] = round(stage["elapsed"], 2)
+            # Keep fast imports distinguishable from older jobs without a timer.
+            stage["elapsed"] = round(stage["elapsed"], 2) or stage["elapsed"]
             if stage["eta"] is not None:
                 stage["eta"] = round(stage["eta"])
         if not row_total and "subtitles" in stages:

@@ -30,6 +30,7 @@ def resolve(cfg, kind):
 
 
 def _subtitles(db, item, check):
+    before = time.monotonic()
     sources = json.loads(item["subs"])
     cues, errors, hashes = [], [], []
     denied = False
@@ -57,6 +58,8 @@ def _subtitles(db, item, check):
         with lib.transaction(db):
             for n, (a, b, track, text, style, raw) in enumerate(cues[offset:offset + 200], offset):
                 lib.record(db, item, n, a, b, text, {"raw": raw, "track": track, "style": style})
+            db.execute("UPDATE jobs SET elapsed=elapsed+? WHERE id=?", (time.monotonic() - before, item["job"]))
+        before = time.monotonic()
     if errors:
         raise failure("已保留读到的字幕。其余出错：" + " / ".join(errors))
 

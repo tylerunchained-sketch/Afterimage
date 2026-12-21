@@ -199,6 +199,11 @@ def put(db, name, value):
     db.execute("INSERT OR REPLACE INTO control VALUES(?,?)", (name, str(value)))
 
 
+def clear_unused_through(db, title):
+    if not db.execute("SELECT 1 FROM media WHERE title=? LIMIT 1", (title,)).fetchone():
+        db.execute("DELETE FROM control WHERE name=?", ("through/" + title,))
+
+
 def medium(db, mid):
     row = db.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
     if not row:
@@ -319,6 +324,8 @@ def _edit(db, mid, title=None, ep=None, mode=None, track=None, subs=None, visual
         layers.add("subtitles")
     db.execute("""UPDATE media SET title=:title, ep=:ep, mode=:mode, track=:track, subs=:subs, info=:info
                   WHERE id=:id""", new)
+    if new["title"] != row["title"]:
+        clear_unused_through(db, row["title"])
     _reset(db, new, layers, False)
     from . import locations
     if locations.token(db, mid):

@@ -158,11 +158,14 @@ def queued(db, item, check):
     started = time.monotonic()
 
     def report(done, total):
+        nonlocal started
         check(force=True)
-        db.execute("""UPDATE jobs SET done=?,cursor=?,elapsed=?
+        now = time.monotonic()
+        db.execute("""UPDATE jobs SET done=?,cursor=?,elapsed=elapsed+?
                       WHERE id=? AND state='running' AND revision=?""",
-                   (done, item["duration"] * done / max(1, total), time.monotonic() - started,
+                   (done, item["duration"] * done / max(1, total), now - started,
                     item["job"], item["revision"]))
+        started = now
 
     scope = reader.Scope(item["title"], item["ep"])
     process(db, scope, item["reason"], mid=item["id"], check=check, report=report)

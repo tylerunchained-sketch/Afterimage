@@ -27,6 +27,7 @@ class WorkerTests(FilmCase):
         result = worker.start(self.db, foreground=True)
         self.assertFalse(result["failures"], result)
         self.assertEqual(result["progress"], 1.)
+        self.assertGreater(result["items"][0]["stages"]["subtitles"]["elapsed"], 0)
         self.assertFalse(result["worker"])
         calls = self.calls()
         self.assertEqual(len({c[0] for c in calls}), 1)

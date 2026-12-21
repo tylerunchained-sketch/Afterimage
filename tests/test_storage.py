@@ -60,6 +60,18 @@ class SyntheticLibrary(unittest.TestCase):
 
 
 class StorageTests(SyntheticLibrary):
+    def test_last_episode_removal_clears_only_its_saved_progress(self):
+        one = self.add()
+        self.add(ep=2)
+        self.add("乙")
+        lib.put(self.db, "through/甲", "看完")
+        lib.put(self.db, "through/乙", "1@00:02")
+        self.remove(ids=[one])
+        self.assertEqual(lib.get(self.db, "through/甲"), "看完")
+        self.remove()
+        self.assertEqual(lib.get(self.db, "through/甲"), "")
+        self.assertEqual(lib.get(self.db, "through/乙"), "1@00:02")
+
     def test_distinct_birth_and_write_times_use_the_same_file_identity(self):
         pic, = self.record(self.add(), "orange")
         os.utime(pic, (1701000000, 1701000000))

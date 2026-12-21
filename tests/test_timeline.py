@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QToolTip
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from afterimage import cinema, desktop, library as lib, pipeline, reader, ui
 from afterimage.shot_finder import ShotFinder
@@ -236,6 +236,41 @@ class TimelineTests(SyntheticLibrary):
         self.assertIsNone(p.scope)
         self.assertFalse(QApplication.activeModalWidget())
 
+    def test_through_survives_switch_and_restart_without_opening_records(self):
+        self.episode(1, 2, "甲")
+        self.episode(1, 2, "乙")
+        p = self.open_page("看完")
+        first = p.work.currentText()
+        second = "甲" if first == "乙" else "乙"
+        p.work.setCurrentText(second)
+        self.assertEqual(p.through.text(), "")
+        p.through.setText("1@00:05")
+        p.work.setCurrentText(first)
+        self.assertEqual(p.through.text(), "看完")
+        self.assertIsNone(p.scope)
+        self.assertFalse(p.entries)
+        p.through.setText("1@00:04")
+        self.w.close_panel()
+        w = desktop.Window(self.home)
+        self.addCleanup(w.db.close)
+        self.addCleanup(w.close_panel)
+        w.switch(1)
+        page = w.library
+        page.work.setCurrentText(first)
+        self.assertEqual(page.through.text(), "1@00:04")
+        self.assertIsNone(page.scope)
+        page.work.setCurrentText(second)
+        self.assertEqual(page.through.text(), "1@00:05")
+        page.confirm()
+        self.assertTrue(all(row["end"] <= 5 for row in page.entries))
+        page.through.clear()
+        page.work.setCurrentText(first)
+        page.through.setText("1@")
+        page.work.setCurrentText(second)
+        self.assertEqual(page.through.text(), "")
+        page.work.setCurrentText(first)
+        self.assertEqual(page.through.text(), "1@00:04")
+
     def test_hover_click_drag_and_keyboard(self):
         self.episode(1, 951)
         p = self.open_page()
@@ -249,10 +284,19 @@ class TimelineTests(SyntheticLibrary):
             event = QMouseEvent(QEvent.MouseMove, QPointF(pos), QPointF(bar.mapToGlobal(pos)),
                                 Qt.NoButton, buttons, Qt.NoModifier)
             QApplication.sendEvent(bar, event)
-        with patch.object(p, "load", wraps=p.load) as load, patch.object(QToolTip, "showText") as tip:
+        with patch.object(p, "load", wraps=p.load) as load:
+            for positions in (range(0, bar.width(), 5), range(bar.width()-1, -1, -5)):
+                for x in positions:
+                    move(QPoint(x, left.y()))
+                    self.assertTrue(bar.tip.isVisible())
+                    self.assertTrue(self.w.rect().contains(bar.tip.geometry()))
+                    self.assertLess(bar.tip.geometry().bottom(), bar.mapTo(self.w, left).y() - left.y())
+                    self.assertIn(clock_range(bar.pages[bar._at(x)]), bar.tip.text())
+            QApplication.sendEvent(bar, QEvent(QEvent.Leave))
+            self.assertTrue(bar.tip.isHidden())
             move(right)
-            self.assertIn("第 1 集", tip.call_args[0][1])
-            self.assertIn("01:32:00", tip.call_args[0][1])
+            self.assertIn("第 1 集", bar.tip.text())
+            self.assertIn("01:32:00", bar.tip.text())
             self.assertEqual(bar.value(), 0)
             self.assertEqual(p.offset, 0)
             load.assert_not_called()
@@ -265,9 +309,10 @@ class TimelineTests(SyntheticLibrary):
             move(bar.rect().center())
             move(left)
             self.assertEqual(p.offset, 920)
-            self.assertIn("00:00", tip.call_args[0][1])
+            self.assertIn("00:00", bar.tip.text())
             self.assertEqual(load.call_count, 1)
             QTest.mouseRelease(bar, Qt.LeftButton, pos=left)
+            self.assertTrue(bar.tip.isHidden())
             self.assertEqual(load.call_count, 2)
             self.assertEqual(p.offset, 0)
             self.assertFalse(p.back.isEnabled())

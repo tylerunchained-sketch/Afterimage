@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime
 import os
 from pathlib import Path
+import sqlite3
 
 from PySide6.QtCore import QProcess, QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QImage, QPixmap
@@ -48,9 +49,11 @@ class LibraryPage(QWidget):
         self.retry.hide()
         self.removal = lib.get(self.db, "last_removal")
         self.through = QLineEdit()
+        self.through_title = self.saved_through = ""
         self.through.setFixedWidth(114)
         self.through.setPlaceholderText("集数或“看完”")
-        self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。电影通常为第 1 集。整部看完可填“看完”。")
+        self.through.setToolTip("看完第 2 集填 2，第三集看到 12 分 30 秒填 3@12:30。整部看完可填“看完”。\n"
+                                "按作品记住填写的进度，清空可取消记忆。确认范围后才显示资料。")
         self.through.textChanged.connect(self.clear_scope)
         self.through.returnPressed.connect(self.confirm)
         self.episode = combo([("全部可见集", None)])
@@ -226,10 +229,32 @@ class LibraryPage(QWidget):
         except (OSError, ValueError) as exc:
             error(self, exc)
 
+    def remember_through(self):
+        title, value = self.through_title, self.through.text().strip()
+        if not title or value == self.saved_through:
+            return
+        try:
+            if value:
+                reader.Scope.parse(title, value)
+            # A refresh after removal or rename must not recreate the old preference.
+            self.db.execute("""INSERT OR REPLACE INTO control(name,value)
+                               SELECT ?,? WHERE EXISTS(SELECT 1 FROM media WHERE title=?)""",
+                            ("through/" + title, value, title))
+            self.saved_through = value
+        except ValueError:
+            return  # Keep the previous value while an entry is incomplete.
+        except sqlite3.Error as exc:
+            self.window.message(f"未能记住观看进度：{exc}")
+
     def changed_title(self):
-        self.through.clear()
+        self.remember_through()
+        self.through_title = self.work.currentText()
+        self.saved_through = lib.get(self.db, "through/" + self.through_title)
+        self.through.setText(self.saved_through)
         self.filter.clear()
         self.clear_scope()
+        if self.saved_through:
+            self.note.setText("已填入这部作品上次的观看进度。确认范围后查看资料。")
 
     def folder_menu(self):
         menu = QMenu(self)
@@ -298,6 +323,7 @@ class LibraryPage(QWidget):
     def confirm(self):
         try:
             self.scope = reader.Scope.parse(self.work.currentText(), self.through.text().strip())
+            self.remember_through()
             items = reader.coverage(self.db, self.scope)
             self.episode.clear()
             self.episode.addItem("全部可见集", None)
