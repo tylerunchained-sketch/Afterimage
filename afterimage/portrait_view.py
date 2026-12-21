@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from . import annotations as user
 from . import library as lib
-from . import portrait_setup, portraits
+from . import portrait_setup, portraits, roster
 from .characters import Frame, confirm_exclusion, tagged, visibility_field
 from .ui import background, box, button, combo, error, label, panel
 
@@ -49,6 +49,81 @@ def _page(home, scope, params):
         return result, pictures
 
 
+class RosterDialog(QDialog):
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.browser = browser
+        self.setWindowTitle("角色候选名单")
+        self.resize(460, 525)
+        self.entry = QLineEdit()
+        self.entry.setPlaceholderText("输入要添加的名字")
+        self.entry.returnPressed.connect(self.add)
+        self.hidden = QCheckBox("查看已移除")
+        self.hidden.toggled.connect(self.refresh)
+        self.names = QListWidget()
+        self.names.setSpacing(3)
+        self.names.itemDoubleClicked.connect(lambda *_: self.choose())
+        self.change = button("从名单移除", self.toggle)
+        self.use = button("选用名字", self.choose, "primary")
+        layout = box(label("按字幕提及次数排序", "h2"),
+                     label("同一时段只计一次。增删立即保存，仅影响这部作品的候选名单，不改角色标记。", "muted", True),
+                     box(self.entry, button("添加", self.add)), self.names,
+                     box(self.hidden, None, self.change), box(None, button("关闭", self.reject), self.use),
+                     vertical=True)
+        layout.setContentsMargins(16, 16, 16, 16)
+        self.setLayout(layout)
+        self.refresh()
+
+    def refresh(self, *_):
+        hidden = self.hidden.isChecked()
+        old = self.names.currentRow()
+        self.names.clear()
+        if hidden:
+            rows = [(n, None) for n, show in roster.overrides(self.browser.page.db, self.browser.scope).items()
+                    if not show]
+        else:
+            rows = self.browser.roster
+        for name, count in rows:
+            suffix = f"{count} 次" if count else "手动添加"
+            item = QListWidgetItem(name if hidden else f"{name}    ·    {suffix}")
+            item.setData(Qt.UserRole, name)
+            self.names.addItem(item)
+        if rows:
+            self.names.setCurrentRow(max(0, min(old, len(rows)-1)))
+        self.change.setText("恢复到名单" if hidden else "从名单移除")
+        self.change.setEnabled(bool(rows))
+        self.use.setEnabled(bool(rows) and not hidden)
+
+    def write(self, name, include):
+        browser = self.browser
+        try:
+            if browser.page.scope != browser.scope:
+                raise ValueError("观看范围已变化，请重新打开。")
+            roster.edit(browser.page.db, browser.scope, name, include)
+            browser.refresh_roster()
+        except (ValueError, sqlite3.Error) as exc:
+            error(self, exc)
+            return False
+        self.refresh()
+        return True
+
+    def add(self):
+        name = self.entry.text().strip()
+        if self.write(name, True):
+            self.entry.clear()
+            self.hidden.setChecked(False)
+            self.names.setCurrentRow(next(i for i, row in enumerate(self.browser.roster) if row[0] == name))
+
+    def toggle(self):
+        if item := self.names.currentItem():
+            self.write(item.data(Qt.UserRole), self.hidden.isChecked())
+
+    def choose(self):
+        if self.use.isEnabled() and self.names.currentItem():
+            self.chosen = self.names.currentItem().data(Qt.UserRole)
+            self.accept()
+
+
 class PortraitBrowser(QDialog):
     def __init__(self, page):
         super().__init__(page)
@@ -71,6 +146,15 @@ class PortraitBrowser(QDialog):
             self.gallery.addItem("按角色查找 · " + name, name)
             self.name.addItem(name)
         self.name.setCurrentIndex(-1)
+        self.quick = [button("", lambda i=i: self.choose_name(self.roster[i][0])) for i in range(4)]
+        for action in self.quick:
+            action.setStyleSheet("QPushButton {padding:3px 8px; color:#175e53;}")
+        self.manage_names = button("编辑名单…", self.edit_roster, "link")
+        self.manage_names.setStyleSheet("QPushButton {padding:3px 6px;}")
+        self.roster_hint = label("没有高频称呼，可手动添加", "muted")
+        roster.ensure(page.db, self.scope)
+        self.refresh_roster()
+        names = box(label("字幕候选", "muted"), *self.quick, self.roster_hint, None, self.manage_names, gap=6)
         self.gallery.setMaximumWidth(235)
         self.name.setMinimumWidth(110)
         self.name.setMaximumWidth(230)
@@ -133,15 +217,48 @@ class PortraitBrowser(QDialog):
         left = panel(box(label("候选画面", "h2"), self.build, None, self.back, self.next), self.grid, self.status, margin=12)
         right = panel(box(label("核对位置", "h2"), None, self.reject_one, self.open), self.photo, self.caption,
                       box(label("角色名"), self.name, self.save, self.exclude, gap=6),
-                      box(label("名字最早可见"), self.visible_from, None), self.note, margin=12, gap=8)
+                      box(label("名字最早可见"), self.visible_from, None), self.note, margin=10, gap=6)
         body = box(left, right)
         body.setStretch(0, 5)
         body.setStretch(1, 4)
-        layout = box(filters, guide, body, vertical=True)
-        layout.setContentsMargins(16, 16, 16, 16)
+        layout = box(names, filters, guide, body, vertical=True, gap=7)
+        layout.setContentsMargins(14, 10, 14, 10)
         self.setLayout(layout)
         self.resize(QSize(1080, 670).boundedTo(self.screen().availableSize()))
         self.search()
+
+    def refresh_roster(self):
+        self.roster = roster.candidates(self.page.db, self.scope)
+        self.roster_hint.setVisible(not self.roster)
+        self.manage_names.setText(f"全部名单与编辑（{len(self.roster)}）")
+        for i, action in enumerate(self.quick):
+            action.setVisible(i < len(self.roster))
+            if i < len(self.roster):
+                name, count = self.roster[i]
+                short = name if len(name) <= 6 else name[:5] + "…"
+                action.setText((f"{short} · {count}" if count else short).replace("&", "&&"))
+                action.setToolTip(f"{name} · 字幕提及 {count} 次。点击查找并填名，已有勾选时只填名。")
+        current = self.name.currentText()
+        self.name.clear()
+        self.name.addItems(list(dict.fromkeys([n for n, _ in self.roster] + list(self.counts))))
+        self.name.setCurrentIndex(-1)
+        self.name.setCurrentText(current)
+
+    def edit_roster(self):
+        dialog = RosterDialog(self)
+        if dialog.exec():
+            self.choose_name(dialog.chosen)
+        dialog.deleteLater()
+
+    def choose_name(self, name):
+        if self.page.scope != self.scope:
+            return self.reject()
+        if not self.checked() and not self.pending():
+            self.gallery.setCurrentIndex(0)
+            self.cue.setText(name if dict(self.roster).get(name) else "")
+            self.mode()
+        self.name.setCurrentText(name)
+        self.note.setText("已填入角色名。核对金圈并勾选后，点确认才会保存标记。")
 
     def backfill(self):
         if not self.go.isEnabled() or self.page.scope != self.scope:
@@ -294,7 +411,7 @@ class PortraitBrowser(QDialog):
         else:
             self.guidance({})
         self.switch.hide()
-        controls = (self.go, self.gallery, self.cue, self.bilingual, self.words)
+        controls = (self.go, self.gallery, self.cue, self.bilingual, self.words, self.manage_names, *self.quick)
         for control in (*controls, self.method):
             control.setEnabled(False)
         home, scope = self.home, self.scope
@@ -506,7 +623,8 @@ class PortraitBrowser(QDialog):
                 self.grid.item(i).setCheckState(Qt.Unchecked)
                 if i not in negatives and self.gallery.findData(name) < 0:
                     self.gallery.addItem("按角色查找 · " + name, name)
-                    self.name.addItem(name)
+                    if self.name.findText(name) < 0:
+                        self.name.addItem(name)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.preview(self.grid.currentRow())
             self.update_count()

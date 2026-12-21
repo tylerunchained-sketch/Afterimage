@@ -200,8 +200,9 @@ def put(db, name, value):
 
 
 def clear_unused_through(db, title):
+    db.execute("DELETE FROM control WHERE name=?", ("roster_view/" + title,))
     if not db.execute("SELECT 1 FROM media WHERE title=? LIMIT 1", (title,)).fetchone():
-        db.execute("DELETE FROM control WHERE name=?", ("through/" + title,))
+        db.execute("DELETE FROM control WHERE name IN (?,?)", ("through/" + title, "roster/" + title))
 
 
 def medium(db, mid):
@@ -569,6 +570,9 @@ def finish(db, item, state, error=""):
             state = "pending"
         if state == "done" and item["layer"] != "portraits":
             db.execute("UPDATE runs SET complete=1 WHERE version=?", (item["version"],))
+            if item["layer"] == "subtitles" and not item["parent"]:
+                from . import roster
+                roster.seed(db, item["id"], item["version"])
             from . import locations
             locations.publish(db, item["id"], item["version"])
         db.execute("UPDATE jobs SET state=?,error=? WHERE id=? AND state='running'",

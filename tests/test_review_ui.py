@@ -273,8 +273,15 @@ class ReviewUI(SyntheticLibrary):
         for n, text in enumerate(("小枫你来了\n小楓が来た", "等等小枫\n待って小楓さん", "小楓は？")):
             self.db.execute("INSERT INTO notes VALUES(?,?,?,?,?,?)",
                             (version, n, n, n+.5, text, lib.pack({"raw": text})))
+        self.db.execute("UPDATE runs SET complete=1 WHERE version=?", (version,))
         with patch.object(portrait_view, "background", immediate):
             dlg = portrait_view.PortraitBrowser(p)
+            self.assertEqual(dlg.roster, [("小枫", 2)])
+            dlg.quick[0].click()
+            self.assertEqual((dlg.cue.text(), dlg.name.currentText()), ("小枫", "小枫"))
+            self.assertFalse(dlg.checked())
+            dlg.cue.clear()
+            dlg.go.click()
             dlg.cue.setText("小枫")
             dlg.go.click()
             self.assertIn("小楓", dlg.status.text())
@@ -352,6 +359,40 @@ class ReviewUI(SyntheticLibrary):
             dlg.go.click()
             self.assertFalse(dlg.name.currentText())
             self.assertFalse(dlg.batches)
+            dlg.reject()
+
+    def test_edit_roster_and_fill_name_without_losing_checks(self):
+        from afterimage import portrait_index, portrait_view, roster
+        from .test_portraits import Fake, region
+
+        def immediate(parent, work, success, finished):
+            result = work()
+            finished()
+            success(result)
+
+        p = self.page
+        portrait_index.build(self.db, p.scope, "live", lambda: Fake([[region()]]*3))
+        with patch.object(portrait_view, "background", immediate):
+            dlg = portrait_view.PortraitBrowser(p)
+            editor = portrait_view.RosterDialog(dlg)
+            editor.entry.setText("小枫")
+            editor.add()
+            editor.change.click()
+            self.assertFalse(dlg.roster)
+            editor.hidden.setChecked(True)
+            editor.change.click()
+            editor.reject()
+            self.assertEqual(dlg.roster, [("小枫", 0)])
+            dlg.grid.item(0).setCheckState(Qt.Checked)
+            dlg.quick[0].click()
+            self.assertEqual(dlg.name.currentText(), "小枫")
+            self.assertEqual(dlg.checked(), [0])
+            self.assertFalse(user.gallery(self.db, p.scope))
+            dlg.save.click()
+            roster.edit(p.db, p.scope, "小枫", False)
+            dlg.refresh_roster()
+            self.assertEqual(len(user.gallery(p.db, p.scope)["小枫"]), 1)
+            self.assertFalse(dlg.roster)
             dlg.reject()
 
     def test_portrait_browser_discards_stale_progress(self):
