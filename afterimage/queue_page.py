@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame
 from . import importer, library as lib, locations, media, portrait_setup, presets, progress, worker
 from .ui import background, box, button, cell, error, format_time, icon, label, panel, table
 
-COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "deferred": "#846126",
+COLORS = {"done": "#087763", "running": "#285fb2", "failed": "#b74236", "partial": "#a26411", "deferred": "#846126",
           "blocked": "#a26411", "pending": "#63768a", "missing": "#8a95a3", "noted": "#8a95a3"}
 
 
@@ -32,6 +32,31 @@ def timing(row):
             value = duration_text(stage["elapsed"]) if stage["elapsed"] else "未计时"
             parts.append(f"{progress.NAMES[key]} {value}")
     return total, parts
+
+
+def saved_progress(job):
+    """Only continuous passes have a remaining duration on the source clock."""
+    count = job["count"]
+    if job["kind"] == "subtitles":
+        return f"已保留 {count} 条字幕"
+    percent = f'{job["progress"] * 100:.2f}%' if job["progress"] else "<0.01%"
+    if job["kind"] == "portraits":
+        return f"已处理 {count} 张（{percent}）"
+    text = f"已完成 {percent}，已保存 {count} 条"
+    if job.get("method") != "focused":
+        end = job["range"][1]
+        remaining = end - job["through"]
+        if remaining > 0:
+            duration = f"{remaining:.3f} 秒" if remaining < 60 else duration_text(remaining)
+            text += f'，断点 {lib.stamp(job["through"])}，剩余片长 {duration}'
+        else:
+            text += "，已到末尾，任务尚未完成"
+    return text
+
+
+def failure_summary(job):
+    name = progress.NAMES[job["kind"] + ("_review" if job["review"] else "")]
+    return f"{name} · " + (saved_progress(job) if job["partial"] else "失败")
 
 
 class QueuePage(QWidget):
@@ -72,7 +97,7 @@ class QueuePage(QWidget):
         warning.setContentsMargins(15, 9, 12, 9)
         self.waiting.setLayout(warning)
         self.view = table(["作品", "集数", "档位", "字幕", "画面", "声音", "角色索引", "总进度", "本集用时"],
-                          [0, 50, 54, 78, 82, 82, 82, 74, 88], 50)
+                          [0, 50, 54, 88, 84, 84, 84, 74, 88], 50)
         self.view.horizontalHeaderItem(8).setToolTip("累计已记录的处理用时（分:秒或时:分:秒），不含排队和暂停。选中一行查看各步用时。")
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.itemSelectionChanged.connect(self.selected)
@@ -86,7 +111,7 @@ class QueuePage(QWidget):
         self.urgent = button("优先完成", self.prioritize)
         self.more = button("更多…", self.menu)
         self.retry_button = button("", lambda: self.retry_failed(self.failures(self.selection())))
-        self.retry_button.setToolTip("只把所选失败任务放回队列，保留已完成的记录和断点")
+        self.retry_button.setToolTip("仅重新排队出错的任务，保留已保存的记录和断点")
         self.pages = QStackedWidget()
         empty = QWidget()
         image = label()
@@ -129,7 +154,7 @@ class QueuePage(QWidget):
     def selected(self):
         rows = self.selection()
         count = len(self.failures(rows))
-        self.retry_button.setText(f"重试失败项（{count}）")
+        self.retry_button.setText(f"重试出错项（{count}）")
         self.retry_button.setVisible(bool(count))
         self.more.setEnabled(bool(rows))
         self.edit_button.setEnabled(len(rows) == 1)
@@ -138,8 +163,8 @@ class QueuePage(QWidget):
             self.down.setEnabled(False)
             self.urgent.setEnabled(False)
             self.urgent.setText("优先完成")
-            self.detail.setText(f"已选 {len(rows)} 条   ·   可重试 {count} 个失败任务   ·   已移出的条目会跳过" if rows
-                                else "按住 Shift 连选，按住 Ctrl 增减选择，右键可重试失败项。")
+            self.detail.setText(f"已选 {len(rows)} 条   ·   可重试 {count} 项   ·   已移出的条目会跳过" if rows
+                                else "按住 Shift 连选，按住 Ctrl 增减选择，右键可重试出错项。")
             return
         row = rows[0]
         archived = row["pos"] is None
@@ -162,10 +187,15 @@ class QueuePage(QWidget):
             info.append("已移出，资料保留")
         if row["id"] in self.report["blocked"]:
             info.append("等待选择字幕处理方式，双击此行设置")
-        if count:
-            info.append("Shift 连选，Ctrl 多选，右键重试失败项")
+        partial = [j for j in row["jobs"] if j.get("partial")]
+        lines = ["   ·   ".join(info)]
+        if partial:
+            more = f"（另有 {len(partial) - 1} 项部分完成）" if len(partial) > 1 else ""
+            lines.append(failure_summary(partial[0]) + more)
         _, breakdown = timing(row)
-        self.detail.setText("   ·   ".join(info) + ("\n" + "   ·   ".join(breakdown) if breakdown else ""))
+        if breakdown:
+            lines.append("   ·   ".join(breakdown))
+        self.detail.setText("\n".join(lines))
 
     def refresh(self, *_):
         status = worker.status(self.db, archived=self.archive.isChecked())
@@ -251,7 +281,12 @@ class QueuePage(QWidget):
         elif blocked:
             activity = f"开始后先处理可用的 {len(ready)} 项。" if ready else "尚未开始，需先决定如何处理字幕。"
         elif status["failures"]:
-            activity = "部分任务未完成，查看失败摘要后可以从断点重试。"
+            failures = status["failures"]
+            if len(failures) == 1 and failures[0]["partial"]:
+                item = next(r for r in rows if r["id"] == failures[0]["id"])
+                activity = f'《{item["title"][:24]}》第 {item["ep"]} 集 · ' + failure_summary(failures[0])
+            else:
+                activity = "点击影片列表旁的提示查看原因。重试会保留已保存的记录。"
         elif any(j["state"] == "deferred" for row in queued for j in row["jobs"]):
             activity = "有项目暂缓。到模型设置恢复对应项目，再开始处理即可补做。"
         elif total and done == total:
@@ -261,8 +296,12 @@ class QueuePage(QWidget):
         self.summary.setText(headline)
         self.activity.setText(activity)
         warnings = []
-        if status["failures"]:
-            warnings.append(f'{len(status["failures"])} 项失败')
+        partial = sum(f["partial"] for f in status["failures"])
+        failed = len(status["failures"]) - partial
+        if partial:
+            warnings.append(f"{partial} 项部分完成")
+        if failed:
+            warnings.append(f"{failed} 项失败")
         self.notices.setVisible(bool(warnings))
         self.notices.setText("  ·  ".join(warnings))
         view = self.view
@@ -284,6 +323,12 @@ class QueuePage(QWidget):
                            jobs[0])
                 state = job["state"]
                 text = "等字幕" if row["id"] in blocked and state == "pending" else lib.LABELS[state]
+                if job.get("partial"):
+                    prefix = "复核" if job["review"] else "听写" if job["kind"] == "asr" else "已存"
+                    percent = int(job["progress"] * 100)
+                    text = "部分完成" if job["kind"] == "subtitles" or not percent else f"{prefix} {percent}%"
+                    cell(view, i, col, text, tip=failure_summary(job) + "\n" + job["error"], color=COLORS["partial"])
+                    continue
                 if job["review"]:
                     text = "复核" + ("中" if state == "running" else text)
                 elif job["kind"] == "asr":
@@ -324,7 +369,7 @@ class QueuePage(QWidget):
             return
         if self.folder_notice is None:
             self.folder_notice = self.folder_warning(issues)
-            self.folder_notice.setInformativeText("请接回磁盘或恢复原目录。修复后，选中受影响的影片，右键重试失败项。")
+            self.folder_notice.setInformativeText("请接回磁盘或恢复原目录。修复后，选中受影响的影片，右键重试出错项。")
             self.folder_notice.open()
         else:
             self.folder_notice.setText(self.folder_text(issues))
@@ -504,11 +549,11 @@ class QueuePage(QWidget):
             count = lib.retry_selected(self.db, failures)
             self.refresh()
             if not count:
-                return self.window.message("所选条目中已没有可重试的失败任务。")
+                return self.window.message("所选条目中已没有可重试的任务。")
             hint = ""
             if not self.report["worker"] and self.start.isEnabled():
                 hint = f"准备好后点“{self.start.text()}”。"
-            self.window.message(f"已将 {count} 个失败任务重新排队，保留已保存的进度。{hint}")
+            self.window.message(f"已将 {count} 个任务重新排队，保留已保存的进度。{hint}")
         except Exception as exc:
             error(self, exc)
 
@@ -526,9 +571,9 @@ class QueuePage(QWidget):
         menu = QMenu(self)
         if len(rows) == 1 and rows[0]["pos"] is None:
             if any(j["state"] == "failed" for j in rows[0]["jobs"]):
-                menu.addAction("恢复到队列并重试失败项", lambda: lib.retry(self.db, rows[0]["id"]))
+                menu.addAction("恢复到队列并重试出错项", lambda: lib.retry(self.db, rows[0]["id"]))
         else:
-            retry = menu.addAction(f"重试失败项（{len(failures)}）", lambda: self.retry_failed(failures))
+            retry = menu.addAction(f"重试出错项（{len(failures)}）", lambda: self.retry_failed(failures))
             retry.setEnabled(bool(failures))
         if any(row["pos"] is not None for row in rows):
             menu.addAction("修改分析预设…", lambda: self.show_dialog(presets.Presets(self, rows)))
@@ -563,6 +608,6 @@ class QueuePage(QWidget):
 
     def show_errors(self):
         titles = {row["id"]: f'{row["title"]} · 第 {row["ep"]} 集' for row in self.rows}
-        messages = [f'{titles[f["id"]]} · {lib.LABELS[f["layer"]]}\n{f["error"]}' for f in self.report["failures"]]
+        messages = [f'{titles[f["id"]]} · {failure_summary(f)}\n{f["error"]}' for f in self.report["failures"]]
         messages.extend(f"{titles[mid]} · 请双击条目选择字幕处理方式。" for mid in self.report["blocked"])
         self.window.report("待处理项目", "\n\n".join(messages), bool(self.report["failures"]))

@@ -57,6 +57,29 @@ class WorkerTests(FilmCase):
         self.assertFalse(worker.start(self.db, foreground=True)["failures"])
         self.assertEqual([r[1] for r in self.calls()][5:], ["visual"])
 
+    def test_empty_asr_tail_keeps_partial_progress_and_retries_only_tail(self):
+        self.add(self.film(seconds=12), subs=lib.ASR)
+        self.db.execute("UPDATE jobs SET state='done' WHERE layer!='subtitles'")
+        models.save(self.home, {"asr": {"model": "fixture", "base_url": "http://127.0.0.1:8080/v1"}})
+
+        def reply(text):
+            return lib.pack({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}).encode()
+
+        with patch.object(models, "_request", side_effect=[reply("测试")] + [reply("")] * 3):
+            failure, = worker.start(self.db, foreground=True)["failures"]
+        self.assertTrue(failure["partial"])
+        self.assertEqual(failure["count"], 1)
+        self.assertIn(lib.stamp(failure["through"]), failure["error"])
+        self.assertIn("未返回有效听写", failure["error"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM notes").fetchone()[0], 1)
+        lib.retry(self.db)
+        with patch.object(models, "_request", return_value=reply("[无人声]")) as request:
+            result = worker.start(self.db, foreground=True)
+        request.assert_called_once()
+        self.assertFalse(result["failures"])
+        notes = self.db.execute("SELECT start,brief FROM notes ORDER BY n").fetchall()
+        self.assertEqual([tuple(r) for r in notes], [(0., "测试"), (failure["through"], "[无人声]")])
+
     def test_external_and_probe(self):
         path = self.film()
         spec = fixture(self.root)["visual"]

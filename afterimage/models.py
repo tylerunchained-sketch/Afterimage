@@ -354,6 +354,8 @@ class Engine:
             if spec.get("structured") and kind != "visual" and finish != "length":
                 text = json.loads(raw)["声音" if kind == "audio" else "听写"]
             if not isinstance(text, str) or not text.strip(" .…\n\r\t"):
+                if kind == "asr":
+                    raise ModelError(f"{lib.stamp(start)} 至 {lib.stamp(end)} 未返回有效听写，无法确认是否有人声")
                 raise ModelError("模型没有给出可用记录，请核对模型能力和输出长度")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("模型返回格式异常，未记作观察") from exc

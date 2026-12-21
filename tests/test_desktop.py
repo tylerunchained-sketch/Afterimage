@@ -58,6 +58,35 @@ class DesktopTests(FilmCase):
         self.assertIn("全队列已完成 2/2 个视频", page.summary.text())
         self.assertIn("未计时", page.detail.text())
 
+    def test_saved_asr_tail_and_failure_without_records(self):
+        self.add(self.film(), subs=lib.ASR)
+        self.db.execute("UPDATE media SET duration=1000")
+        self.db.execute("UPDATE jobs SET state='done'")
+        self.db.execute("""UPDATE jobs SET state='failed',error='empty',cursor=997.325,done=150
+                           WHERE layer='subtitles'""")
+        window = self.panel()
+        page = window.queue
+        cell = page.view.item(0, 3)
+        self.assertEqual(cell.text(), "听写 99%")
+        self.assertEqual(page.notices.text(), "1 项部分完成")
+        for text in (page.activity.text(), page.detail.text(), cell.toolTip()):
+            self.assertIn("99.73%", text)
+            self.assertIn("已保存 150 条", text)
+            self.assertIn("00:16:37.325", text)
+            self.assertIn("2.675 秒", text)
+        self.assertIn("empty", cell.toolTip())
+        self.db.execute("UPDATE jobs SET state='failed',error='offline' WHERE layer='visual'")
+        page.refresh()
+        self.assertEqual(page.view.item(0, 4).text(), "失败")
+        self.assertIn("1 项失败", page.notices.text())
+        with patch.object(window, "report") as report:
+            page.show_errors()
+            message = report.call_args.args[1]
+            self.assertIn("原声听写 · 已完成 99.73%", message)
+            self.assertIn("画面首遍 · 失败", message)
+            self.assertIn("empty", message)
+            self.assertIn("offline", message)
+
     def test_queue_shift_ctrl_and_right_click_retry(self):
         ids = [self.add(self.film(f"{ep}.mkv"), ep=ep) for ep in range(1, 5)]
         self.db.execute("UPDATE jobs SET state='failed',error='offline',cursor=2,done=1 WHERE layer!='subtitles'")
@@ -106,7 +135,7 @@ class DesktopTests(FilmCase):
             QTimer.singleShot(0, retry)
             view.customContextMenuRequested.emit(point(2))
             start.assert_not_called()
-        self.assertEqual(actions, ["重试失败项（6）", "修改分析预设…", "补建角色索引…"])
+        self.assertEqual(actions, ["重试出错项（6）", "修改分析预设…", "补建角色索引…"])
         for j in self.db.execute("SELECT * FROM jobs"):
             if j["layer"] == "subtitles":
                 self.assertEqual(j["state"], "done")

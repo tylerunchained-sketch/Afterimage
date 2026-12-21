@@ -204,8 +204,6 @@ def status(db, *, archived=False):
         hi = job["hi"] or row["duration"]
         span = hi - lo
         through = max(0., min(job["cursor"] - lo, span))
-        if state == "failed":
-            failures.append({"id": row["id"], "job": job["id"], "layer": layer, "error": job["error"]})
         if state == "blocked" and row["pos"] is not None:
             blocked.append(row["id"])
         extra = {}
@@ -222,11 +220,16 @@ def status(db, *, archived=False):
                 span = len(ranges)
             else:
                 extra["method"] = "legacy"
-        row["jobs"].append({"job": job["id"], "layer": layer, "kind": kind, "state": state,
-                            "review": bool(job["parent"]), "range": [lo, hi], "count": job["done"],
-                            "through": job["cursor"], "elapsed": job["elapsed"],
-                            "progress": progress.fraction(through, span, state in progress.FINISHED),
-                            "version": job["version"], "error": job["error"], **extra})
+        entry = {"job": job["id"], "layer": layer, "kind": kind, "state": state,
+                 "review": bool(job["parent"]), "range": [lo, hi], "count": job["done"],
+                 "through": job["cursor"], "elapsed": job["elapsed"],
+                 "progress": progress.fraction(through, span, state in progress.FINISHED),
+                 "version": job["version"], "error": job["error"], **extra}
+        row["jobs"].append(entry)
+        if state == "failed":
+            # A review starts at lo even before its first record is saved.
+            entry["partial"] = job["done"] > 0
+            failures.append({"id": row["id"], **entry})
     totals = progress.summarize(rows.values(), blocked)
     ready = [row["id"] for row in rows.values() if row["pos"] is not None and row["id"] not in blocked
              and any(j["state"] in ("pending", "running") for j in row["jobs"])]

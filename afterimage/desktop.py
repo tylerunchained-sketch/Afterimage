@@ -247,7 +247,7 @@ class Window(QMainWindow):
         body.setReadOnly(True)
         actions = box(None)
         if retry:
-            actions.addWidget(button("重试所有失败项", dialog.accept, "primary"))
+            actions.addWidget(button("重试所有出错项", dialog.accept, "primary"))
         actions.addWidget(button("关闭", dialog.reject))
         layout = QVBoxLayout(dialog)
         layout.addWidget(body)
