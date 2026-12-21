@@ -98,6 +98,8 @@ Windows 版完整解压后双击 `Afterimage.exe`。源码版先按文末步骤�
 
 点面板左侧 **接入 Agent** 可复制当前资料库的指引。也可以直接让已有 Agent 阅读 [Skill 入口](../skills/afterimage/SKILL.md)。整个 `skills/afterimage` 目录可单独分发，不含影片、权重或机器设置。安装到其他工具时按它们的约定放置，或直接读入口文件。
 
+按角色名找参考图时，`cast --name` 保留精确匹配。加 `--suggest` 后，精确结果放在 `matches`。未命中时另列本次范围内的标记名 `names`，并用字形规范化或多组同时段中日字幕给出 `hints`。核实后用标记原名再查。候选不写入资料库，不会把其他镜头或形态标成同一角色。
+
 ```powershell
 .\Afterimage.cmd doctor
 .\Afterimage.cmd inspect 'D:/Films/海岸'
@@ -120,6 +122,7 @@ $range = @('--title', '海岸', '--through', '3@12:30')
 .\Afterimage.cmd sequence 7 @range --from 04:12.2 --to 04:14 --count 8 --out '原片连看.jpg'
 .\Afterimage.cmd checks @range
 .\Afterimage.cmd cast @range
+.\Afterimage.cmd cast @range --name 'こじか' --suggest
 .\Afterimage.cmd portraits @range --cue '小鹿' --limit 4 --out '称呼附近.jpg'
 .\Afterimage.cmd portraits @range --name '小鹿' --words '雨伞' --limit 6
 .\Afterimage.cmd portraits @range --name '小鹿' --words '站在人群外面' --scan --limit 12

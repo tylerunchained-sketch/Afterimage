@@ -122,7 +122,9 @@ def parser():
     p.add_argument("--visible-from", help=visible_help)
     cast = cmd("cast", "本次范围内用户已标明的角色参考图", scope=True)
     cast.add_argument("--name")
-    cast.add_argument("--excluded", action="store_true", help="单独查看明确排除的位置和撤回编号")
+    mode = cast.add_mutually_exclusive_group()
+    mode.add_argument("--excluded", action="store_true", help="单独查看明确排除的位置和撤回编号")
+    mode.add_argument("--suggest", action="store_true", help="配合 --name，在没有精确标记时列出可见名字和双语字幕线索")
     index = cmd("index-portraits", "按需为已有取样建立可续跑的本地外观索引，不改观察")
     index.allow_abbrev = False
     index.add_argument("--title", required=True, help="作品名，与 works 返回值一致")
@@ -301,6 +303,8 @@ def read(db, a):
                               question=question, visible_from=a.visible_from)
         return user.check(db, scope, a.ref, a.state, a.comment, visible_from=a.visible_from)
     if c == "cast":
+        if a.suggest:
+            return user.lookup_cast(db, scope, a.name)
         return user.gallery(db, scope, a.name, excluded=a.excluded)
     if c == "portraits":
         from . import portraits

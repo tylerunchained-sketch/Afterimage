@@ -2,6 +2,7 @@
 from collections import Counter
 from itertools import groupby
 import re
+import unicodedata
 
 _HAN = r"[一-鿿㐀-䶿々]"
 _KANA = re.compile("[ぁ-ゖァ-ヺ]")
@@ -30,15 +31,59 @@ def can_align(cue):
     return bool(re.fullmatch(_HAN + "+", cue))
 
 
-def aligned_name(rows, cue):
-    """Use one unambiguous pair per source interval. Keep the original text and refs for inspection."""
-    pairs = {}
-    japanese = []
+def _intervals(rows):
     for _, group in groupby(rows, lambda r: (r["id"], r["start"], r["end"])):
         cn, jp = {}, {}
         for row in group:
             for is_jp, line in _lines(row):
                 (jp if is_jp else cn)[line] = row
+        yield cn, jp
+
+
+def _fold(text):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in text)
+
+
+def cast_hints(rows, cue, names):
+    """Compare two supplied spellings in either direction, never assign an identity."""
+    key = _fold(cue.strip())
+    labels = {name: _fold(name) for name in names}
+    same = [name for name, spelling in labels.items() if spelling == key]
+    if same:
+        return [dict(name=name, reason="normalized") for name in same]
+    if len(key) < 2 or not labels:
+        return []
+    pairs = {}
+    for cn, jp in _intervals(rows):
+        if len(cn) != 1 or len(jp) != 1:
+            continue
+        left, right = next(iter(cn)), next(iter(jp))
+        a, b = _fold(left), _fold(right)
+        if (key in a) == (key in b):
+            continue
+        source, target = (a, b) if key in a else (b, a)
+        row = cn[left]
+        pairs[source, target] = dict(episode=row["episode"], start=row["start"], end=row["end"],
+                                     cn=left, jp=right, refs=[row["ref"], jp[right]["ref"]])
+    ranked = []
+    for name, spelling in labels.items():
+        hits = [(s, t) for s, t in pairs if spelling not in s and
+                (spelling in t if len(spelling) > 1 else spelling == t)]
+        if len(hits) * 2 <= len(pairs) or len({s for s, _ in hits}) < 2 or len({t for _, t in hits}) < 2:
+            continue
+        ranked.append(dict(name=name, reason="parallel_subtitles", pairs=len(hits), example=pairs[hits[0]]))
+    ranked.sort(key=lambda r: -r["pairs"])
+    if len(ranked) > 1 and ranked[0]["pairs"] == ranked[1]["pairs"]:
+        return []
+    return ranked[:1]
+
+
+def aligned_name(rows, cue):
+    """Use one unambiguous pair per source interval. Keep the original text and refs for inspection."""
+    pairs = {}
+    japanese = []
+    for cn, jp in _intervals(rows):
         japanese.extend(jp)
         if len(cn) != 1 or len(jp) != 1:
             continue

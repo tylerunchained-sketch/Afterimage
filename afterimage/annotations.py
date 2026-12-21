@@ -147,6 +147,20 @@ def withdraw(db, scope, ref, key):
     return _append(db, scope, ref, undo)
 
 
+def lookup_cast(db, scope, name):
+    """Keep suggested names separate from the exact, user-confirmed gallery."""
+    from . import reader, subtitle_names
+    if not name or not name.strip():
+        raise ValueError("用 --name 指定要找的角色名")
+    matches = gallery(db, scope, name)
+    if matches:
+        return {"matches": matches}
+    names = sorted({role["name"] for data in visible(db, scope).values()
+                    for role in data.get("characters", ())})
+    rows = reader.query(db, scope, stream=True, layer="subtitles", notes=True)
+    return {"matches": {}, "names": names, "hints": subtitle_names.cast_hints(rows, name, names)}
+
+
 def gallery(db, scope, name=None, *, excluded=False):
     """Show one kind of judgement at a time, including stills from older analyses."""
     from .reader import _ref

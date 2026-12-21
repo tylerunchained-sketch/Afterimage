@@ -203,6 +203,48 @@ class PortraitTests(SyntheticLibrary):
                             (version, n, start, start + .5, text, lib.pack({"raw": text, "style": style})))
         return version
 
+    def test_cast_spelling_hints_are_scoped_and_do_not_relabel(self):
+        self.mark("小鹿")
+        self.mark("后来者", 1., self.scope)
+        self.subtitles(self.two, [(0, "CN", "小鹿在吗"), (0, "JP", "こじかはいる？"),
+                                  (2, "CN", "谢谢小鹿"), (2, "JP", "ありがとう こじか")])
+        before = list(self.db.iterdump())
+        def lookup(name, through="2"):
+            return self.cli("--name", name, "--suggest", command="cast", through=through)
+
+        self.assertEqual(self.cli("--name", "こじか", command="cast"), {})
+        self.assertEqual(lookup("小鹿")["matches"], self.cli("--name", "小鹿", command="cast"))
+        self.assertEqual(lookup("こじか", "2@2.49"), dict(matches={}, names=["小鹿"], hints=[]))
+        answer = lookup("コジカ", "2@2.50")
+        self.assertEqual(answer["matches"], {})
+        hint, = answer["hints"]
+        self.assertEqual((hint["name"], hint["pairs"]), ("小鹿", 2))
+        self.assertEqual(hint["example"]["jp"], "こじかはいる？")
+        self.assertNotIn("后来者", str(answer))
+        self.assertIn("后来者", lookup("unknown")["names"])
+        self.assertEqual(before, list(self.db.iterdump()))
+
+    def test_cast_hints_reverse_direction_ties_and_withdrawal(self):
+        self.mark("こじか")
+        self.subtitles(self.one, [(0, "", "小鹿在吗\nこじかとウサギがいる？"),
+                                  (1, "", "小鹿来吧\nこじかとウサギ、おいで")])
+        def hints(name):
+            return self.cli("--name", name, "--suggest", command="cast")["hints"]
+        self.assertEqual(hints("小鹿")[0]["name"], "こじか")
+        self.assertEqual(hints("コジカ"), [dict(name="こじか", reason="normalized")])
+        other = self.mark("ウサギ", 1.)
+        self.assertFalse(hints("小鹿"))
+        user.withdraw(self.db, self.scope, self.first, other["key"])
+        self.assertEqual(hints("小鹿")[0]["name"], "こじか")
+
+    def test_cast_hints_ignore_duplicate_asr_and_ambiguous_intervals(self):
+        self.mark()
+        self.subtitles(self.one, [(0, "", "小鹿在吗\nこじかはいる？"),
+                                  (1, "", "小鹿在吗\nこじかはいる？"),
+                                  (2, "CN", "小鹿来了"), (2, "CN", "另外一句"), (2, "JP", "こじかだ")])
+        self.subtitles(self.two, [(1, "", "小鹿你好\nこんにちは こじか")], kind="asr")
+        self.assertEqual(self.cli("--name", "こじか", "--suggest", command="cast")["hints"], [])
+
     def test_bilingual_cues_expand_only_from_visible_subtitle_pairs(self):
         self.build()
         first = self.subtitles(self.one, [(0, "Text - CN", "小枫你来了"), (0, "Text - JP", "小楓が来た"),
