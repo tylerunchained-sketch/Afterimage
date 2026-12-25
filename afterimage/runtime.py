@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes as ct
 import os
 import subprocess as sp
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -116,25 +117,35 @@ class Meter:
         self.peak = self.baseline = None
         self.last = 0.
         self.model_ram = None
+        self._lock = threading.Lock()
         self.tick()
 
     def tick(self, child=None):
-        if child:
-            self.model_ram = peak_ram(child.proc) or self.model_ram
-        if not self.gpu or time.monotonic() - self.last < .8:
+        ram = peak_ram(child.proc) if child else None
+        sample = False
+        with self._lock:
+            if ram:
+                self.model_ram = max(self.model_ram or 0., ram)
+            now = time.monotonic()
+            if self.gpu and now - self.last >= .8:
+                self.last = now
+                sample = True
+        if not sample:
             return
-        self.last = time.monotonic()
         try:
             result = sp.check_output(["nvidia-smi", "--query-gpu=memory.used",
                                       "--format=csv,noheader,nounits"], creationflags=HIDDEN,
                                      stderr=sp.DEVNULL, timeout=3)
             value = sum(map(int, result.splitlines()))
-            if self.baseline is None:
-                self.baseline = value
-            self.peak = max(self.peak or 0, value)
+            with self._lock:
+                if self.baseline is None:
+                    self.baseline = value
+                self.peak = max(self.peak or 0, value)
         except (OSError, ValueError, sp.SubprocessError):
-            self.gpu = False
+            with self._lock:
+                self.gpu = False
 
     def report(self):
-        return {"worker_peak_mib": peak_ram(), "model_peak_mib": self.model_ram,
-                "device_start_mib": self.baseline, "device_sampled_peak_mib": self.peak}
+        with self._lock:
+            return {"worker_peak_mib": peak_ram(), "model_peak_mib": self.model_ram,
+                    "device_start_mib": self.baseline, "device_sampled_peak_mib": self.peak}

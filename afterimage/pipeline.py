@@ -1,10 +1,13 @@
 """Independent observations. The same code serves small probes and durable work."""
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import http.client
 import json
+import queue
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -90,6 +93,7 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
     """Bound retries per window. A retry never writes a second record for the same input."""
     for attempt in range(3):
         check()
+        before = engine.child
         try:
             result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type)
             result["attempts"] = attempt + 1
@@ -97,10 +101,12 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
         except PermissionError:
             raise
         except (OSError, http.client.HTTPException, models.ModelError):
+            check()
             if attempt == 2:
                 raise
-            if engine.child and (engine.child.proc.poll() is not None or attempt > 0):
-                engine.close()
+            failed = engine.child or before
+            if failed and (failed.proc.poll() is not None or attempt > 0):
+                engine.reset_if(failed)
             time.sleep(.25 * 2 ** attempt)
 
 
@@ -209,6 +215,119 @@ def _spans(ranges):
     yield start, stop
 
 
+def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=False, visual_type="general"):
+    """Run windows sequentially or with bounded concurrency while committing strictly in order."""
+    workers = spec.get("concurrency", 1) if spec else 1
+    if workers <= 1:
+        for a, b, payload, facts in segments_fn(check):
+            check()
+            result = analyze(engine, spec, kind, a, b, payload, facts, check, review, visual_type=visual_type)
+            on_result(a, b, payload, facts, result)
+        return
+
+    cancel = threading.Event()
+    wake = threading.Event()
+    prod_q = queue.Queue(maxsize=max(2, workers))
+
+    def worker_check(force=False):
+        if cancel.is_set():
+            raise lib.Interrupted
+
+    def put_item(entry):
+        while not cancel.is_set():
+            try:
+                prod_q.put(entry, timeout=.1)
+                wake.set()
+                return
+            except queue.Full:
+                continue
+
+    def producer():
+        try:
+            for seg in segments_fn(worker_check):
+                if cancel.is_set():
+                    return
+                put_item(("item", seg))
+            put_item(("eof", None))
+        except lib.Interrupted:
+            pass
+        except BaseException as exc:
+            put_item(("error", exc))
+
+    def run_one(a, b, payload, facts):
+        with engine.track_requests(cancel):
+            return analyze(engine, spec, kind, a, b, payload, facts, worker_check, review, visual_type=visual_type)
+
+    prod = threading.Thread(target=producer, name="afterimage-prefetch", daemon=True)
+    prod.start()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="afterimage-infer")
+    in_flight = {}
+    completed = {}
+    next_seq = commit_seq = 0
+    prod_done = False
+    prod_error = None
+    selected = False
+    max_uncommitted = max(workers * 2, workers + 2)
+    try:
+        while True:
+            wake.clear()
+            check()
+            progressed = False
+
+            for seq in list(in_flight):
+                a, b, payload, facts, fut = in_flight[seq]
+                if fut.done():
+                    del in_flight[seq]
+                    completed[seq] = (a, b, payload, facts, fut)
+                    progressed = True
+
+            while commit_seq in completed:
+                a, b, payload, facts, entry = completed.pop(commit_seq)
+                result = entry.result() if isinstance(entry, concurrent.futures.Future) else entry
+                on_result(a, b, payload, facts, result)
+                commit_seq += 1
+                progressed = True
+
+            while not prod_done and len(in_flight) < workers and (next_seq - commit_seq) < max_uncommitted:
+                try:
+                    tag, val = prod_q.get_nowait()
+                except queue.Empty:
+                    break
+                progressed = True
+                if tag == "eof":
+                    prod_done = True
+                elif tag == "error":
+                    prod_error = val
+                    prod_done = True
+                else:
+                    a, b, payload, facts = val
+                    seq = next_seq
+                    next_seq += 1
+                    if payload is None:
+                        completed[seq] = (a, b, payload, facts,
+                                          analyze(engine, spec, kind, a, b, None, facts, check, review,
+                                                  visual_type=visual_type))
+                    else:
+                        if not selected:
+                            engine.select(spec, check, kind)
+                            selected = True
+                        fut = pool.submit(run_one, a, b, payload, facts)
+                        fut.add_done_callback(lambda _: wake.set())
+                        in_flight[seq] = (a, b, payload, facts, fut)
+
+            if prod_done and commit_seq == next_seq:
+                if prod_error is not None:
+                    raise prod_error
+                break
+
+            if not progressed:
+                wake.wait(.15)
+    finally:
+        engine.abort(cancel)
+        pool.shutdown(wait=True, cancel_futures=True)
+        prod.join(timeout=5)
+
+
 def process(db, home, item, engine, check):
     kind = kind_for(item)
     review = bool(item["parent"])
@@ -275,14 +394,15 @@ def process(db, home, item, engine, check):
     if n and cursor >= end - (.000063 if kind == "visual" else .05):
         return
     before = time.monotonic()
-    def segments():
-        for left, right in _spans(ranges):
-            if right > cursor:
-                yield from windows(item, kind, params, check, max(cursor, left), right, boundaries)
+    start_cursor = cursor
 
-    for a, b, payload, facts in segments():
-        check()
-        result = analyze(engine, spec, kind, a, b, payload, facts, check, review, visual_type=visual_type)
+    def segments(seg_check):
+        for left, right in _spans(ranges):
+            if right > start_cursor:
+                yield from windows(item, kind, params, seg_check, max(start_cursor, left), right, boundaries)
+
+    def commit(a, b, payload, facts, result):
+        nonlocal before, cursor, n
         if lib.signature(item["path"]) != item["stat"]:
             raise ValueError("处理期间原片发生变化，请核实后重连")
         follow = None
@@ -313,6 +433,8 @@ def process(db, home, item, engine, check):
         n += 1
         check(force=True)
 
+    _run_windows(segments, engine, spec, kind, check, commit, review=review, visual_type=visual_type)
+
 
 def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=False, check=None,
           visual_type="general"):
@@ -336,11 +458,13 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
         check = check or (lambda: None)
         t = time.monotonic()
         try:
-            for a, b, payload, facts in windows(item, kind, params, check, start, end):
-                result = analyze(engine, spec, kind, a, b, payload, facts, check, visual_type=visual_type)
+            def collect(a, b, payload, facts, result):
                 if kind == "visual":
                     result["frames"] = [at for at, _ in payload or ()]
                 observations.append({"start": a, "end": b, **result})
+
+            _run_windows(lambda seg_check: windows(item, kind, params, seg_check, start, end),
+                         engine, spec, kind, check, collect, visual_type=visual_type)
         finally:
             engine.close()
     return {"kind": kind, "model": spec["model"], "observations": observations,

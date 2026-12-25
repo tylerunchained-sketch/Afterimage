@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import http.client
 import json
 import os
 import re
 import socket
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -145,7 +147,7 @@ def validate(cfg, *, files=False):
                 if not Path(cmd[0]).is_file():
                     raise LocalModelUnavailable("找不到自管服务的可执行文件")
                 for token in cmd[1:]:
-                    if token.lower().endswith(".gguf"):
+                    if token.lower().endswith((".gguf", ".basalt")):
                         _weights(Path(spec.get("cwd", ""), token))
         else:
             if not isinstance(spec["base_url"], str):
@@ -163,7 +165,7 @@ def validate(cfg, *, files=False):
                     raise ValueError("直接填写密钥时，外部服务请使用 HTTPS")
                 if check_files:
                     api_keys.read(spec)
-        for name in ("timeout", "startup", "max_tokens"):
+        for name in ("timeout", "startup", "max_tokens", "concurrency"):
             if name in spec and (type(spec[name]) is not int or spec[name] <= 0):
                 raise ValueError(f"{name} 需要正整数")
         options = spec.get("options", {})
@@ -199,7 +201,7 @@ def identify(spec):
     """Fingerprint the effective configuration without writing paths or secret values to observations."""
     files = []
     for arg in spec.get("command", []):
-        if arg.lower().endswith((".exe", ".gguf")):
+        if arg.lower().endswith((".exe", ".gguf", ".basalt")):
             file = Path(spec.get("cwd", ""), arg)
             if file.is_file():
                 files.append(lib.signature(file))
@@ -247,6 +249,9 @@ def build_request(spec, kind, start, end, media, review=False, *, visual_type="g
             **spec.get("options", {}), **extra}
 
 
+_ACTIVE = threading.local()
+
+
 def _request(url, timeout, data=None, key_env=None):
     # Direct connection, no redirects, ambient proxies or automatic uploads to another host.
     parts = urlsplit(url)
@@ -261,16 +266,36 @@ def _request(url, timeout, data=None, key_env=None):
         body = data.body
     else:
         body = lib.pack(data).encode("utf8") if data is not None else None
+    registry = getattr(_ACTIVE, "registry", None)
+    registered = False
+    if registry is not None:
+        lock, conns, cancel = registry
+        with lock:
+            if cancel.is_set():
+                raise lib.Interrupted
+            conns.add(conn)
+            registered = True
     try:
+        if registered:
+            conn.connect()
+            with registry[0]:
+                if registry[2].is_set():
+                    raise lib.Interrupted
         conn.request("POST" if data is not None else "GET", parts.path or "/", body, headers)
         response = conn.getresponse()
-        if not 200 <= response.status < 300:
-            reason = {400: "请核对接口格式、模型输入能力和请求参数", 401: "请检查 API Key",
-                      403: "请检查账号、区域和模型权限", 404: "请核对 API 根地址和模型 ID",
-                      413: "请求体超过服务限制", 429: "服务限流或可用额度不足"}.get(response.status, "请检查模型服务")
-            raise ModelError(f"模型接口返回 HTTP {response.status}，{reason}")
-        return response.read()
+        try:
+            if not 200 <= response.status < 300:
+                reason = {400: "请核对接口格式、模型输入能力和请求参数", 401: "请检查 API Key",
+                          403: "请检查账号、区域和模型权限", 404: "请核对 API 根地址和模型 ID",
+                          413: "请求体超过服务限制", 429: "服务限流或可用额度不足"}.get(response.status, "请检查模型服务")
+                raise ModelError(f"模型接口返回 HTTP {response.status}，{reason}")
+            return response.read()
+        finally:
+            response.close()
     finally:
+        if registered:
+            with registry[0]:
+                registry[1].discard(conn)
         conn.close()
 
 
@@ -280,73 +305,113 @@ class Engine:
         self.child = self.spec = self.url = None
         self.meter = meter or Meter()
         self.load_time = 0.
+        self._lock = threading.RLock()
+        self._conn_lock = threading.Lock()
+        self._conns = set()
 
     def close(self):
-        if self.child:
-            child, self.child = self.child, None
-            self.meter.tick(child)
-            child.close()
-        self.spec = self.url = None
+        with self._lock:
+            if self.child:
+                child, self.child = self.child, None
+                self.meter.tick(child)
+                child.close()
+            self.spec = self.url = None
+
+    def reset_if(self, expected_child):
+        """Close the managed child only if it is still the same failed instance."""
+        with self._lock:
+            if expected_child is not None and self.child is expected_child:
+                self.close()
+
+    @contextmanager
+    def track_requests(self, cancel):
+        previous = getattr(_ACTIVE, "registry", None)
+        _ACTIVE.registry = (self._conn_lock, self._conns, cancel)
+        try:
+            yield
+        finally:
+            _ACTIVE.registry = previous
+
+    def abort(self, cancel=None):
+        with self._conn_lock:
+            if cancel is not None:
+                cancel.set()
+            conns = list(self._conns)
+        for conn in conns:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def select(self, spec, check, kind="visual"):
-        if spec == self.spec and (not self.child or self.child.proc.poll() is None):
-            validate({kind: spec})
-            return
-        validate({kind: spec}, files=True)
-        self.close()
-        started = time.monotonic()
-        if "command" in spec:
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                port = sock.getsockname()[1]
-            root = f"http://127.0.0.1:{port}"
-            argv = [a.replace("{port}", str(port)) for a in spec["command"]]
-            try:
-                self.child = Child(argv, spec.get("cwd"))
-            except PermissionError as exc:
-                raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查权限和安全软件报告") from exc
-            except FileNotFoundError as exc:
-                raise LocalModelUnavailable("找不到本机模型服务或其工作目录") from exc
-            except OSError as exc:
-                if getattr(exc, "winerror", None) in (225, 226, 577, 1260):
-                    raise LocalModelUnavailable("本机模型服务被系统拦截，请检查安全软件报告") from exc
-                raise
-            try:
-                while True:
-                    check()
-                    self.meter.tick(self.child)
-                    if self.child.proc.poll() is not None:
-                        raise ModelError(f"自管模型启动失败，退出码 {self.child.proc.returncode}，请检查参数和可用资源")
-                    try:
-                        _request(root + spec.get("health", "/health"), 1.5, key_env=spec.get("key_env"))
-                        break
-                    except PermissionError as exc:
-                        raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查网络和安全软件报告") from exc
-                    except (OSError, http.client.HTTPException, ModelError):
-                        if time.monotonic() - started >= spec.get("startup", 240):
-                            raise ModelError("自管模型启动超时，请检查启动参数和资源") from None
-                        time.sleep(.3)
-            except BaseException:
-                self.close()
-                raise
-            self.url = root + spec.get("api_path", "/v1")
-        else:
-            self.url = spec["base_url"]
-        self.spec = spec
-        self.load_time += time.monotonic() - started
+        with self._lock:
+            if spec == self.spec and (not self.child or self.child.proc.poll() is None):
+                validate({kind: spec})
+                return
+            validate({kind: spec}, files=True)
+            self.close()
+            started = time.monotonic()
+            if "command" in spec:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                root = f"http://127.0.0.1:{port}"
+                argv = [a.replace("{port}", str(port)) for a in spec["command"]]
+                try:
+                    self.child = Child(argv, spec.get("cwd"))
+                except PermissionError as exc:
+                    raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查权限和安全软件报告") from exc
+                except FileNotFoundError as exc:
+                    raise LocalModelUnavailable("找不到本机模型服务或其工作目录") from exc
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in (225, 226, 577, 1260):
+                        raise LocalModelUnavailable("本机模型服务被系统拦截，请检查安全软件报告") from exc
+                    raise
+                try:
+                    while True:
+                        check()
+                        self.meter.tick(self.child)
+                        if self.child.proc.poll() is not None:
+                            raise ModelError(f"自管模型启动失败，退出码 {self.child.proc.returncode}，请检查参数和可用资源")
+                        try:
+                            _request(root + spec.get("health", "/health"), 1.5, key_env=spec.get("key_env"))
+                            break
+                        except PermissionError as exc:
+                            raise LocalModelUnavailable("系统拒绝访问本机模型服务，请检查网络和安全软件报告") from exc
+                        except (OSError, http.client.HTTPException, ModelError):
+                            if time.monotonic() - started >= spec.get("startup", 240):
+                                raise ModelError("自管模型启动超时，请检查启动参数和资源") from None
+                            time.sleep(.3)
+                except BaseException:
+                    self.close()
+                    raise
+                self.url = root + spec.get("api_path", "/v1")
+            else:
+                self.url = spec["base_url"]
+            self.spec = spec
+            self.load_time += time.monotonic() - started
 
     def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general"):
         payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type)
-        self.select(spec, check, kind)
+        with self._lock:
+            self.select(spec, check, kind)
+            url = self.url
+            child = self.child
         payload = providers.adapt(spec, payload, media)
         check()
         t = time.monotonic()
         try:
             route = providers.PATHS[spec.get("api", "chat")]
-            buf = _request(self.url.rstrip("/") + route, spec.get("timeout", 120),
+            buf = _request(url.rstrip("/") + route, spec.get("timeout", 120),
                            payload, spec if "key_dpapi" in spec else spec.get("key_env"))
         finally:
-            self.meter.tick(self.child)
+            self.meter.tick(child)
         try:
             data = json.loads(buf)
             text, finish = providers.output(spec, data)
