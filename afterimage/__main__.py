@@ -231,7 +231,8 @@ def doctor(home, cfg=None):
         spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
         if spec:
             models.validate({kind: spec}, files=True)
-            result["models"][kind] = {"model": spec["model"], "managed": "command" in spec}
+            result["models"][kind] = {"model": spec["model"], "managed": "command" in spec,
+                                      "concurrency": spec.get("concurrency", 1)}
     result["ready"] = bool(result["ffmpeg"] and result["ffprobe"] and
                            {"visual", "audio"} <= result["models"].keys() | set(result["deferred"]))
     return result

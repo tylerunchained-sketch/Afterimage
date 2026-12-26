@@ -4,6 +4,7 @@ __pycache__/
 *.db*
 *.sqlite*
 *.gguf
+*.basalt
 *.mp4
 *.mkv
 *.wav

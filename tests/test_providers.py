@@ -159,6 +159,22 @@ class Selection(FilmCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_parallel_setting_is_visible_and_survives_editing_the_same_endpoint(self):
+        w = desktop.Window(self.home)
+        self.addCleanup(w.db.close)
+        self.addCleanup(w.close_panel)
+        page = w.models
+        spec = {"model": "fixture", "base_url": "http://127.0.0.1:8100/v1", "concurrency": 3}
+        page.editor.setPlainText(json.dumps({"visual": spec}))
+        page.save()
+        self.assertIn("并发 3", page.rows["visual"][0].text())
+        config = models.settings(self.home)
+        self.assertEqual(config["visual"], spec)
+        dialog = preferences.ConnectionDialog(page, "visual", config["visual"])
+        self.assertEqual(dialog.spec()["concurrency"], 3)
+        dialog.url.setText("http://127.0.0.1:8101/v1")
+        self.assertNotIn("concurrency", dialog.spec())
+
     def test_qwen_workspace_root_controls_key_and_request(self):
         for name in ("千问 · 国际", "千问 · 北京"):
             for root in ("https://workspace.invalid/compatible-mode/v1", "http://127.0.0.1:9090/v1"):

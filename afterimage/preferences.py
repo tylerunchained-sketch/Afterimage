@@ -295,6 +295,8 @@ class ModelPage(QWidget):
                 service = next((p.name for p in providers.PRESETS if p.root == root),
                                urlsplit(root).hostname if root else "本机自管")
                 text = f'{service}   ·   {spec["model"]}'
+                if spec.get("concurrency", 1) > 1:
+                    text = f'并发 {spec["concurrency"]}   ·   {text}'
             if role in models.deferred(cfg):
                 text = "暂缓   ·   " + text
             inherited = role == "asr" and not spec and "audio" in cfg.get("defer", [])

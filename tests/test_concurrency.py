@@ -1,20 +1,25 @@
 """Bounded concurrency tests: strict commit order, partial recovery, abort and retries."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import subprocess
 import sys
 import threading
 import time
-from unittest.mock import MagicMock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
+from unittest.mock import MagicMock, patch
 
-from afterimage import library as lib, models, pipeline, reader, runtime, worker
+from afterimage import library as lib
+from afterimage import models, pipeline, reader, runtime, worker
+from afterimage.__main__ import doctor
+
 from .support import FilmCase
+from .test_storage import jpeg
 
 
 class _ThreadedServer:
-    def __init__(self, handler_fn):
+    def __init__(self, handler_fn, *, before_body=None):
         self.handler_fn = handler_fn
         self.lock = threading.Lock()
         self.active = 0
@@ -58,13 +63,18 @@ class _ThreadedServer:
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
+                    if before_body:
+                        self.wfile.write(data[:1])
+                        self.wfile.flush()
+                        before_body()
+                        data = data[1:]
                     self.wfile.write(data)
                 except OSError:
                     pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(.05,), daemon=True)
         self.thread.start()
 
     def close(self):
@@ -75,6 +85,15 @@ class _ThreadedServer:
 
 def _prompt_text(body):
     return body["messages"][-1]["content"][-1]["text"]
+
+
+def _unique_windows(item, kind, params, check, start, stop, boundaries=()):
+    # Distinct lengths identify requests even when arrival, completion and
+    # retry order differ. The same suffix is produced on a resumed run.
+    for a, b in pairwise((0, 1, 3, 6, 10, 15, 21, 28)):
+        if start <= a and b <= stop:
+            check()
+            yield a, b, [(a, jpeg("purple"))], {"cuts": []}
 
 
 class ConcurrencyTests(FilmCase):
@@ -98,9 +117,23 @@ class ConcurrencyTests(FilmCase):
         fp2 = models.identify(spec)
         self.assertNotEqual(fp1["config"], fp2["config"])
 
+    def test_concurrency_is_scheduling_only_and_old_keys_can_resume(self):
+        original = {"model": "x", "base_url": "http://127.0.0.1:8080/v1"}
+        parallel = dict(original, concurrency=3)
+        identity = models.identify(original)
+        self.assertEqual(models.identify(parallel), identity)
+        self.assertEqual(models.identify(dict(parallel, concurrency=1)), identity)
+        previous = lib.key(parallel, [])
+        self.assertEqual(models.identify(parallel, previous=previous)["config"], previous)
+        changed = models.identify(dict(parallel, model="other"), previous=previous)
+        self.assertNotEqual(changed["config"], previous)
+        self.assertNotEqual(changed["config"], identity["config"])
+        report = doctor(self.home, {"audio": parallel, "visual": original})
+        self.assertEqual([report["models"][k]["concurrency"] for k in ("visual", "audio", "asr")], [1, 3, 3])
+
     def test_out_of_order_completion_commits_in_strict_order(self):
         path = self.film(seconds=30, audio=False)
-        mid = self.add(path)
+        self.add(path)
 
         def handle(idx, body):
             # Earlier requests finish slower so results complete out of order.
@@ -116,84 +149,68 @@ class ConcurrencyTests(FilmCase):
         self.assertFalse(report["failures"], report)
         self.assertEqual(report["progress"], 1.)
         self.assertGreaterEqual(srv.peak, 2)
+        self.assertLessEqual(srv.peak, 4)
 
         rows = self.db.execute("SELECT n,start,end,brief,body FROM notes ORDER BY n").fetchall()
         self.assertGreaterEqual(len(rows), 4)
         self.assertEqual([r["n"] for r in rows], list(range(len(rows))))
-        for prev, cur in zip(rows, rows[1:]):
+        for prev, cur in pairwise(rows):
             self.assertAlmostEqual(prev["end"], cur["start"], places=3)
         for row in rows:
             span = f"片段时长 {row['end'] - row['start']:.3f} 秒。"
             self.assertIn(span, json.loads(row["body"])["raw"])
 
+    @patch.object(pipeline, "windows", _unique_windows)
     def test_mid_batch_failure_preserves_prefix_and_does_not_commit_suffix(self):
-        path = self.film(seconds=30, audio=False)
+        path = self.film(seconds=28, audio=False)
         mid = self.add(path)
-        fail_window = {"active": True}
-
-        def handle(idx, body):
-            # Window 0 finishes slower, Window 1 always fails, Windows 2+ finish fast.
-            # Identify window 1 by its start/duration or sequence order of first submission.
-            if fail_window["active"] and idx in (1, 4, 5):
-                return 503, ""
-            if idx == 0:
-                time.sleep(0.25)
-            else:
-                time.sleep(0.02)
-            return 200, f"画面：正常观测 {idx}"
-
-        # Make failure deterministic by window content: fail on the second window's exact frame timestamps.
-        seen_keys = []
-        key_lock = threading.Lock()
+        repaired = threading.Event()
 
         def handle_by_window(idx, body):
-            prompt = _prompt_text(body)
-            with key_lock:
-                if prompt not in seen_keys:
-                    seen_keys.append(prompt)
-                win_no = seen_keys.index(prompt)
-            if fail_window["active"] and win_no == 1:
+            span = _prompt_text(body).splitlines()[0]
+            if not repaired.is_set() and " 2.000 " in span:
                 return 503, ""
-            if win_no == 0:
+            if " 1.000 " in span:
                 time.sleep(0.25)
-            else:
-                time.sleep(0.02)
-            return 200, f"画面：窗口编号{win_no}"
+            return 200, f"画面：{span}"
 
         srv = _ThreadedServer(handle_by_window)
         self.addCleanup(srv.close)
         models.save(self.home, {"visual": {"model": "fixture", "base_url": srv.url, "concurrency": 4}})
         report = worker.start(self.db, foreground=True)
         self.assertEqual(len(report["failures"]), 1, report)
-        rows = self.db.execute("SELECT n,start,end,brief FROM notes ORDER BY n").fetchall()
-        # Only window 0 may be committed; windows 2+ must NOT skip ahead past failed window 1.
+        rows = self.db.execute("SELECT * FROM notes ORDER BY n").fetchall()
         self.assertEqual([r["n"] for r in rows], [0])
-        self.assertIn("窗口编号0", rows[0]["brief"])
+        self.assertIn(" 1.000 ", rows[0]["brief"])
+        self.assertEqual(sum(" 2.000 " in _prompt_text(body) for body in srv.calls), 3)
+        self.assertTrue(any(" 3.000 " in _prompt_text(body) for body in srv.calls))
 
-        # Repair server, retry, and ensure resumption completes cleanly from window 1 onward.
-        fail_window["active"] = False
+        # Lowering concurrency after a failure must not re-bill the saved prefix.
+        repaired.set()
+        models.save(self.home, {"visual": {"model": "fixture", "base_url": srv.url}})
         lib.retry(self.db, mid)
         resumed = worker.start(self.db, foreground=True)
         self.assertFalse(resumed["failures"], resumed)
         self.assertEqual(resumed["progress"], 1.)
-        final_rows = self.db.execute("SELECT n,start,end FROM notes ORDER BY n").fetchall()
-        self.assertGreaterEqual(len(final_rows), 4)
-        self.assertEqual([r["n"] for r in final_rows], list(range(len(final_rows))))
-        self.assertEqual(final_rows[0]["end"], rows[0]["end"])
-        for prev, cur in zip(final_rows, final_rows[1:]):
+        final_rows = self.db.execute("SELECT * FROM notes ORDER BY n").fetchall()
+        self.assertEqual([r["n"] for r in final_rows], list(range(7)))
+        self.assertEqual(final_rows[0], rows[0])
+        self.assertEqual(sum(" 1.000 " in _prompt_text(body) for body in srv.calls), 1)
+        for prev, cur in pairwise(final_rows):
             self.assertAlmostEqual(prev["end"], cur["start"], places=3)
 
     def test_concurrent_pause_aborts_inflight_and_resumes_cleanly(self):
         path = self.film(seconds=42, audio=False)
         self.add(path)
         gate = threading.Event()
+        waiting = threading.Event()
 
         def handle(idx, body):
-            # First window finishes quickly so we can trigger pause while windows 1..4 are in flight.
-            if idx == 0:
-                time.sleep(0.05)
-            else:
-                gate.wait(timeout=1.5)
+            # Only the first window contains the black-to-white flash.
+            images = {p["image_url"]["url"] for p in body["messages"][-1]["content"] if p["type"] == "image_url"}
+            if len(images) == 1:
+                waiting.set()
+                gate.wait(timeout=12)
             return 200, f"画面：段{idx}"
 
         srv = _ThreadedServer(handle)
@@ -219,13 +236,14 @@ class ConcurrencyTests(FilmCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.03)
 
+        self.assertTrue(waiting.wait(3))
         t_pause = time.monotonic()
         worker.control(self.db, "pause")
         deadline = time.monotonic() + 8
         while self.db.execute("SELECT 1 FROM jobs WHERE state='running'").fetchone():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.03)
-        # Active socket abort should exit promptly rather than waiting for full timeout.
+        # No response headers are available until we explicitly release the server.
         self.assertLess(time.monotonic() - t_pause, 3.0)
 
         worker.control(self.db, "release")
@@ -233,14 +251,16 @@ class ConcurrencyTests(FilmCase):
         gate.set()
 
         committed_before = self.db.execute("SELECT n,start,end FROM notes ORDER BY n").fetchall()
-        self.assertGreaterEqual(len(committed_before), 1)
+        self.assertEqual(len(committed_before), 1)
 
         final = worker.start(self.db, foreground=True)
         self.assertFalse(final["failures"], final)
         self.assertEqual(final["progress"], 1.)
         rows = self.db.execute("SELECT n,start,end FROM notes ORDER BY n").fetchall()
         self.assertEqual([r["n"] for r in rows], list(range(len(rows))))
-        for prev, cur in zip(rows, rows[1:]):
+        self.assertEqual(rows[0], committed_before[0])
+        self.assertAlmostEqual(rows[-1]["end"], 42)
+        for prev, cur in pairwise(rows):
             self.assertAlmostEqual(prev["end"], cur["start"], places=3)
 
     def test_concurrent_truncated_file_commits_valid_prefix_before_producer_error(self):
@@ -258,6 +278,130 @@ class ConcurrencyTests(FilmCase):
         self.assertTrue(rows)
         self.assertLess(rows[-1]["end"], 22.)
 
+    def test_pause_during_partial_http_body_does_not_wait_for_server(self):
+        reading, release = threading.Event(), threading.Event()
+
+        def stall():
+            reading.set()
+            release.wait(8)
+
+        srv = _ThreadedServer(lambda *_: (200, "画面：未收完"), before_body=stall)
+        self.addCleanup(srv.close)
+        self.addCleanup(release.set)
+        spec = {"model": "fixture", "base_url": srv.url, "concurrency": 2, "timeout": 6}
+        deadline = time.monotonic() + 4
+
+        def check():
+            if reading.is_set():
+                time.sleep(.1)
+                raise lib.Interrupted
+            self.assertLess(time.monotonic(), deadline)
+
+        def segments(check):
+            yield 0, 1, [(0, jpeg("blue"))], {}
+
+        store = MagicMock()
+        with self.assertRaises(lib.Interrupted):
+            pipeline._run_windows(segments, models.Engine(), spec, "visual", check, store)
+        self.assertLess(time.monotonic(), deadline)
+        store.assert_not_called()
+        self.assertEqual(len(srv.calls), 1)
+
+    def test_slow_body_is_not_a_network_timeout_or_a_second_request(self):
+        srv = _ThreadedServer(lambda *_: (200, "画面：完整"), before_body=lambda: time.sleep(.45))
+        self.addCleanup(srv.close)
+        spec = {"model": "fixture", "base_url": srv.url, "concurrency": 2, "timeout": 2}
+        result = pipeline.observe(models.Engine(), spec, "visual", 0, 1, [(0, jpeg("blue"))], lambda: None)
+        self.assertEqual(result["raw"], "画面：完整")
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(len(srv.calls), 1)
+
+    def test_interrupted_producer_propagates_after_signal_only_prefix(self):
+        def segments(check):
+            yield 0, 1, None, {"gap": True}
+            yield 1, 2, None, {"peak": 0}
+            raise lib.Interrupted
+
+        saved = []
+        deadline = time.monotonic() + 3
+        spec = {"model": "x", "command": ["missing.exe", "{port}"], "concurrency": 2}
+        with self.assertRaises(lib.Interrupted), patch.object(models.Engine, "select") as choose:
+            pipeline._run_windows(segments, models.Engine(), spec, "audio",
+                                  lambda: self.assertLess(time.monotonic(), deadline),
+                                  lambda *args: saved.append(args[-1]))
+        choose.assert_not_called()
+        self.assertEqual([row["raw"] for row in saved], ["此处无音频样本", "静音（解码样本全零）"])
+
+    def test_signal_prefix_is_saved_even_if_the_first_model_start_fails(self):
+        def segments(check):
+            yield 0, 1, None, {"gap": True}
+            yield 1, 2, None, {"peak": 0}
+            yield 2, 3, b"sound", {}
+
+        saved = []
+        spec = {"model": "x", "command": [str(self.root / "missing.exe"), "{port}"], "concurrency": 3}
+        with self.assertRaises(models.LocalModelUnavailable):
+            pipeline._run_windows(segments, models.Engine(), spec, "audio", lambda: None,
+                                  lambda a, b, *args: saved.append((a, b)))
+        self.assertEqual(saved, [(0, 1), (1, 2)])
+
+    def test_parallel_audio_and_inherited_asr_keep_separate_observations(self):
+        self.add(self.film(seconds=24), subs=lib.ASR)
+
+        def handle(idx, body):
+            content = body["messages"][-1]["content"]
+            if [item["type"] for item in content] != ["input_audio", "text"]:
+                return 400, ""
+            time.sleep(.12 if idx % 2 == 0 else .03)
+            return 200, "听写原文" if "逐字听写" in _prompt_text(body) else "持续的音调"
+
+        srv = _ThreadedServer(handle)
+        self.addCleanup(srv.close)
+        spec = {"model": "fixture", "base_url": srv.url, "concurrency": 2}
+        models.save(self.home, {"audio": spec, "defer": ["visual"]})
+        status = worker.start(self.db, foreground=True)
+        self.assertFalse(status["failures"], status)
+        self.assertEqual(srv.peak, 2)
+        for layer, expected in (("audio", "持续的音调"), ("subtitles", "听写原文")):
+            rows = self.db.execute("SELECT n,start,end,body FROM notes JOIN runs USING(version) "
+                                   "WHERE layer=? ORDER BY n", (layer,)).fetchall()
+            self.assertGreaterEqual(len(rows), 3)
+            self.assertEqual({json.loads(row["body"])["raw"] for row in rows}, {expected})
+            self.assertAlmostEqual(rows[0]["start"], 0)
+            self.assertAlmostEqual(rows[-1]["end"], 24, places=2)
+            for prev, cur in pairwise(rows):
+                self.assertAlmostEqual(prev["end"], cur["start"])
+
+    def test_late_error_cannot_restart_a_replacement_or_a_busy_server(self):
+        spec = {"model": "fixture", "command": ["test.exe", "{port}"], "concurrency": 2}
+        engine = models.Engine()
+        old, new = MagicMock(), MagicMock()
+        old.proc.poll.return_value = new.proc.poll.return_value = None
+        engine.spec, engine.child, engine.url = spec, old, "http://127.0.0.1:8080"
+
+        def replacement(*args, **kwargs):
+            engine.child = new
+            raise models.ModelError("late reply")
+
+        with patch.object(models, "_request", side_effect=replacement), self.assertRaises(models.ModelError):
+            engine.ask(spec, "audio", 0, 1, b"wav", lambda: None, restart_on_error=True)
+        new.close.assert_not_called()
+        self.assertIs(engine.child, new)
+
+        def another_failure(*args, **kwargs):
+            def fail(*args, **kwargs):
+                raise models.ModelError("concurrent error")
+            with patch.object(models, "_request", side_effect=fail), self.assertRaises(models.ModelError):
+                engine.ask(spec, "audio", 1, 2, b"wav", lambda: None, restart_on_error=True)
+            new.close.assert_not_called()
+            return b'{"choices":[{"message":{"content":"success"}}]}'
+
+        with patch.object(models, "_request", side_effect=another_failure):
+            result = engine.ask(spec, "audio", 0, 1, b"wav", lambda: None)
+        self.assertEqual(result["raw"], "success")
+        engine.reset_if(new)
+        new.close.assert_called_once()
+
     def test_concurrent_probe_preserves_order(self):
         path = self.film(seconds=24, audio=False)
 
@@ -271,7 +415,7 @@ class ConcurrencyTests(FilmCase):
         res = pipeline.probe(self.home, path, "visual", 0, 24)
         obs = res["observations"]
         self.assertGreaterEqual(len(obs), 3)
-        for prev, cur in zip(obs, obs[1:]):
+        for prev, cur in pairwise(obs):
             self.assertAlmostEqual(prev["end"], cur["start"], places=3)
         self.assertFalse(self.db.execute("SELECT 1 FROM notes").fetchone())
 

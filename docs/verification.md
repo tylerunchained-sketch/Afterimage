@@ -2,9 +2,11 @@
 
 在项目根目录运行 `.venv\Scripts\python.exe -m unittest discover -v`。测试使用临时资料库、合成影片和测试专用服务，依赖已有的 FFmpeg 和 FFprobe。无需真实模型、网络账号或个人影片。
 
-0.8.7 共 279 项。普通桌面环境会跳过其中 7 项可选的 OpenCV 运动检查。要覆盖这些检查，可在单独的测试环境安装 `requirements.txt` 以及兼容的 `opencv-python-headless`。Windows 包单独运行[解压验证](build.md)，包括首次启动指南和无桌面的后台执行。
+普通桌面环境会跳过 7 项可选的 OpenCV 运动检查。要覆盖这些检查，可在单独的测试环境安装 `requirements.txt` 以及兼容的 `opencv-python-headless`。Windows 包单独运行[解压验证](build.md)，包括首次启动指南和无桌面的后台执行。
 
 ## 自动检查
+
+- 运行 `python -m unittest tests.test_concurrency -v` 可单独核对并发处理。用本机模拟服务让片段乱序返回、卡在响应头前或正文中途、反复出错。检查暂停、降回串行续跑、按原片时间保存、旧断点和自管服务重启。用临时文件检查 `.basalt` 权重缺失和变化，无需下载模型。
 
 - 核对队列视频总数、单集累计用时、复核明细、字幕计时和角色索引续跑。切换作品并重开面板，验证进度独立回填、清空和确认前隐藏资料。沿滑条双向连续悬停，检查提示框位置和内容，确认不加载其他页。
 

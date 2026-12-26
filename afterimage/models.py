@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
 import http.client
+import io
 import json
 import os
 import re
@@ -197,7 +197,7 @@ def save(home, cfg):
     os.replace(f.name, Path(home) / "models.json")
 
 
-def identify(spec):
+def identify(spec, *, previous=None):
     """Fingerprint the effective configuration without writing paths or secret values to observations."""
     files = []
     for arg in spec.get("command", []):
@@ -205,7 +205,12 @@ def identify(spec):
             file = Path(spec.get("cwd", ""), arg)
             if file.is_file():
                 files.append(lib.signature(file))
-    return {"model": spec["model"], "config": lib.key({k: v for k, v in spec.items() if k != "key_dpapi"}, files)}
+    config = {k: v for k, v in spec.items() if k != "key_dpapi"}
+    # Scheduling does not change the input. Continue checkpoints from builds
+    # that included an explicit concurrency value if their full key matches.
+    if "concurrency" in config and previous != lib.key(config, files):
+        del config["concurrency"]
+    return {"model": spec["model"], "config": lib.key(config, files)}
 
 
 def build_request(spec, kind, start, end, media, review=False, *, visual_type="general"):
@@ -249,10 +254,65 @@ def build_request(spec, kind, start, end, media, review=False, *, visual_type="g
             **spec.get("options", {}), **extra}
 
 
-_ACTIVE = threading.local()
+class _ResponseReader(io.RawIOBase):
+    """Keep the socket alive when HTTPConnection hands it off to a close-delimited response."""
+
+    def __init__(self, stream, mode):
+        self.stream = stream
+        self.owner = stream.sock.makefile(mode, buffering=0)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        stream = self.stream
+        return stream.transfer(stream.sock.recv_into, buffer, time.monotonic() + stream.timeout)
+
+    def close(self):
+        self.owner.close()
+        super().close()
 
 
-def _request(url, timeout, data=None, key_env=None):
+class _InterruptibleSocket:
+    """Poll for pause on the I/O thread, retaining the configured network timeout.
+
+    A cross-thread shutdown cannot reliably interrupt a timed recv on Windows.
+    Read directly into the HTTP buffer so a poll timeout never poisons a SocketIO.
+    """
+    def __init__(self, sock, timeout, check):
+        self.sock = sock
+        self.timeout = timeout
+        self.check = check
+
+    def transfer(self, operation, buffer, deadline):
+        while True:
+            self.check()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out")
+            self.sock.settimeout(min(.2, remaining))
+            try:
+                return operation(buffer)
+            except TimeoutError:
+                continue
+
+    def sendall(self, data):
+        deadline = time.monotonic() + self.timeout
+        remaining = memoryview(data)
+        while remaining:
+            sent = self.transfer(self.sock.send, remaining, deadline)
+            if not sent:
+                raise ConnectionError("connection closed during upload")
+            remaining = remaining[sent:]
+
+    def makefile(self, mode):
+        return io.BufferedReader(_ResponseReader(self, mode))
+
+    def close(self):
+        self.sock.close()
+
+
+def _request(url, timeout, data=None, key_env=None, *, check=None):
     # Direct connection, no redirects, ambient proxies or automatic uploads to another host.
     parts = urlsplit(url)
     client = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
@@ -266,21 +326,11 @@ def _request(url, timeout, data=None, key_env=None):
         body = data.body
     else:
         body = lib.pack(data).encode("utf8") if data is not None else None
-    registry = getattr(_ACTIVE, "registry", None)
-    registered = False
-    if registry is not None:
-        lock, conns, cancel = registry
-        with lock:
-            if cancel.is_set():
-                raise lib.Interrupted
-            conns.add(conn)
-            registered = True
     try:
-        if registered:
+        if check is not None:
+            check()
             conn.connect()
-            with registry[0]:
-                if registry[2].is_set():
-                    raise lib.Interrupted
+            conn.sock = _InterruptibleSocket(conn.sock, timeout, check)
         conn.request("POST" if data is not None else "GET", parts.path or "/", body, headers)
         response = conn.getresponse()
         try:
@@ -293,9 +343,6 @@ def _request(url, timeout, data=None, key_env=None):
         finally:
             response.close()
     finally:
-        if registered:
-            with registry[0]:
-                registry[1].discard(conn)
         conn.close()
 
 
@@ -306,8 +353,7 @@ class Engine:
         self.meter = meter or Meter()
         self.load_time = 0.
         self._lock = threading.RLock()
-        self._conn_lock = threading.Lock()
-        self._conns = set()
+        self._in_use = 0
 
     def close(self):
         with self._lock:
@@ -320,34 +366,9 @@ class Engine:
     def reset_if(self, expected_child):
         """Close the managed child only if it is still the same failed instance."""
         with self._lock:
-            if expected_child is not None and self.child is expected_child:
+            if (expected_child is not None and self.child is expected_child
+                    and (not self._in_use or expected_child.proc.poll() is not None)):
                 self.close()
-
-    @contextmanager
-    def track_requests(self, cancel):
-        previous = getattr(_ACTIVE, "registry", None)
-        _ACTIVE.registry = (self._conn_lock, self._conns, cancel)
-        try:
-            yield
-        finally:
-            _ACTIVE.registry = previous
-
-    def abort(self, cancel=None):
-        with self._conn_lock:
-            if cancel is not None:
-                cancel.set()
-            conns = list(self._conns)
-        for conn in conns:
-            sock = getattr(conn, "sock", None)
-            if sock is not None:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-            try:
-                conn.close()
-            except OSError:
-                pass
 
     def select(self, spec, check, kind="visual"):
         with self._lock:
@@ -397,19 +418,39 @@ class Engine:
             self.spec = spec
             self.load_time += time.monotonic() - started
 
-    def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general"):
+    def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general",
+            restart_on_error=False):
         payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type)
         with self._lock:
+            check()
             self.select(spec, check, kind)
             url = self.url
             child = self.child
+            self._in_use += 1
+        failed = False
+        try:
+            return self._infer(spec, kind, start, end, media, payload, check, url, child)
+        except PermissionError:
+            raise
+        except (OSError, http.client.HTTPException, ModelError):
+            check()
+            failed = True
+            raise
+        finally:
+            with self._lock:
+                self._in_use -= 1
+                if failed and child and (restart_on_error or child.proc.poll() is not None):
+                    self.reset_if(child)
+
+    def _infer(self, spec, kind, start, end, media, payload, check, url, child):
         payload = providers.adapt(spec, payload, media)
         check()
         t = time.monotonic()
         try:
             route = providers.PATHS[spec.get("api", "chat")]
             buf = _request(url.rstrip("/") + route, spec.get("timeout", 120),
-                           payload, spec if "key_dpapi" in spec else spec.get("key_env"))
+                           payload, spec if "key_dpapi" in spec else spec.get("key_env"),
+                           check=check if spec.get("concurrency", 1) > 1 else None)
         finally:
             self.meter.tick(child)
         try:

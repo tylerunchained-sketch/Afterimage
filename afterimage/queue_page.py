@@ -76,7 +76,7 @@ class QueuePage(QWidget):
         self.start = button("开始处理", self.run, "primary", "play")
         self.pause = button("暂停", lambda: self.command("pause"), symbol="pause")
         self.release = button("释放模型", lambda: self.command("release"))
-        self.release.setToolTip("在当前请求结束后暂停并释放自管模型，外部服务不受影响")
+        self.release.setToolTip("停在已保存的进度并释放自管模型，外部服务保持运行")
         controls = box(self.count, box(self.summary, self.activity, vertical=True, gap=4),
                        self.pause, self.release, self.start, gap=12)
         controls.setStretch(1, 1)

@@ -11,7 +11,8 @@ import threading
 import time
 from pathlib import Path
 
-from . import library as lib, locations, media, models, recheck, sampling
+from . import library as lib
+from . import locations, media, models, recheck, sampling
 from .observations import UNCERTAIN, brief, visual_text
 
 REVISION = 1
@@ -93,9 +94,9 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
     """Bound retries per window. A retry never writes a second record for the same input."""
     for attempt in range(3):
         check()
-        before = engine.child
         try:
-            result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type)
+            result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type,
+                                restart_on_error=attempt == 1)
             result["attempts"] = attempt + 1
             return result
         except PermissionError:
@@ -104,9 +105,6 @@ def observe(engine, spec, kind, start, end, payload, check, *, review=False, vis
             check()
             if attempt == 2:
                 raise
-            failed = engine.child or before
-            if failed and (failed.proc.poll() is not None or attempt > 0):
-                engine.reset_if(failed)
             time.sleep(.25 * 2 ** attempt)
 
 
@@ -227,7 +225,7 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
 
     cancel = threading.Event()
     wake = threading.Event()
-    prod_q = queue.Queue(maxsize=max(2, workers))
+    prod_q = queue.Queue(maxsize=workers)
 
     def worker_check(force=False):
         if cancel.is_set():
@@ -249,14 +247,11 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
                     return
                 put_item(("item", seg))
             put_item(("eof", None))
-        except lib.Interrupted:
-            pass
-        except BaseException as exc:
+        except BaseException as exc:  # Forward every producer exit to the thread that owns the job.
             put_item(("error", exc))
 
     def run_one(a, b, payload, facts):
-        with engine.track_requests(cancel):
-            return analyze(engine, spec, kind, a, b, payload, facts, worker_check, review, visual_type=visual_type)
+        return analyze(engine, spec, kind, a, b, payload, facts, worker_check, review, visual_type=visual_type)
 
     prod = threading.Thread(target=producer, name="afterimage-prefetch", daemon=True)
     prod.start()
@@ -267,7 +262,7 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
     prod_done = False
     prod_error = None
     selected = False
-    max_uncommitted = max(workers * 2, workers + 2)
+    max_uncommitted = workers * 2
     try:
         while True:
             wake.clear()
@@ -279,6 +274,10 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
                 if fut.done():
                     del in_flight[seq]
                     completed[seq] = (a, b, payload, facts, fut)
+                    # Finish earlier windows, but stop dispatching new work
+                    # once a later window has exhausted its retries.
+                    if fut.exception() is not None:
+                        prod_done = True
                     progressed = True
 
             while commit_seq in completed:
@@ -289,6 +288,7 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
                 progressed = True
 
             while not prod_done and len(in_flight) < workers and (next_seq - commit_seq) < max_uncommitted:
+                check()
                 try:
                     tag, val = prod_q.get_nowait()
                 except queue.Empty:
@@ -307,6 +307,10 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
                         completed[seq] = (a, b, payload, facts,
                                           analyze(engine, spec, kind, a, b, None, facts, check, review,
                                                   visual_type=visual_type))
+                        if seq == commit_seq:
+                            # Publish an initial gap or silence before trying
+                            # to start a model for the first audible segment.
+                            break
                     else:
                         if not selected:
                             engine.select(spec, check, kind)
@@ -323,7 +327,7 @@ def _run_windows(segments_fn, engine, spec, kind, check, on_result, *, review=Fa
             if not progressed:
                 wake.wait(.15)
     finally:
-        engine.abort(cancel)
+        cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)
         prod.join(timeout=5)
 
@@ -332,12 +336,12 @@ def process(db, home, item, engine, check):
     kind = kind_for(item)
     review = bool(item["parent"])
     prior = {}
-    if kind == "visual" and item["version"]:
+    if kind != "subtitles" and item["version"]:
         existing = db.execute("SELECT provenance FROM runs WHERE version=?", (item["version"],)).fetchone()
         if existing:
             prior = json.loads(existing[0])
     # Never reclassify a started review, and never narrow a user-requested range.
-    focus = prior.get("focus")
+    focus = prior.get("focus") if kind == "visual" else None
     if not prior and recheck.is_automatic(item):
         focus = recheck.pending_plan(db, item)
         if not focus:
@@ -381,7 +385,7 @@ def process(db, home, item, engine, check):
             models.validate({kind: spec}, files=True)
         prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review,
                                       visual_type=visual_type)
-        provenance.update(models.identify(spec), prompt=lib.key(prompt["messages"]))
+        provenance.update(models.identify(spec, previous=prior.get("config")), prompt=lib.key(prompt["messages"]))
     boundaries = set()
     if kind == "visual":
         boundaries = _boundaries(db, item["id"])
@@ -467,6 +471,7 @@ def probe(home, path, kind, start, end, mode="standard", track=None, *, gpu=Fals
                          engine, spec, kind, check, collect, visual_type=visual_type)
         finally:
             engine.close()
-    return {"kind": kind, "model": spec["model"], "observations": observations,
+    return {"kind": kind, "model": spec["model"], "concurrency": spec.get("concurrency", 1),
+            "observations": observations,
             "loaded_seconds": round(engine.load_time, 3), "total_seconds": round(time.monotonic() - t, 3),
             **engine.meter.report()}
