@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import library as lib
-from . import locations, media, models, recheck, sampling
+from . import locations, media, models, providers, recheck, sampling
 from .observations import UNCERTAIN, brief, visual_text
 
 REVISION = 1
@@ -78,9 +78,9 @@ def _boundaries(db, mid):
 def doubts(kind, result):
     raw = result["raw"].strip()
     flags = []
-    if result.get("finish") in ("length", "max_tokens"):
+    if providers.truncated(result.get("finish")):
         flags.append("输出未完")
-    if any(recheck.questions(raw)) or re.search(r"看不清|听不清|无法辨认", raw):
+    if recheck.has_doubt(kind, result["raw"]):
         flags.append("辨识疑点")
     if kind == "audio" and result.get("peak") and re.fullmatch(
             r"(声音[：: ]*)?(静音|无声|没有声音|完全无声|未检测到声音)[。.!！ ]*", raw):
@@ -157,11 +157,14 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, vi
         visual_type = "motion"
     result = observe(engine, spec, kind, a, b, payload, check, review=review, visual_type=visual_type)
     result.update(facts, method="model")
+    if kind in ("visual", "audio"):
+        result["review_format"] = recheck.FORMAT
     result["flags"] = doubts(kind, result)
     if kind == "visual":
         result["visual_prompt"] = visual_type
-        text, guessed = visual_text(result["raw"])
-        if text != result["raw"]:
+        text, guessed = visual_text(result["raw"], current=True)
+        # Preserve literal review headings in OCR even on readers with the old fallback.
+        if text != result["raw"] or "需复核" in result["raw"]:
             result["visible"] = text
         if guessed:
             result["flags"].append(UNCERTAIN)

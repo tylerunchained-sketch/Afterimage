@@ -20,7 +20,7 @@ def _issues(row):
         elif "输出未完" in body.get("flags", ()):
             yield "incomplete", "原声记录未写完"
         else:
-            for text, _ in recheck.questions(body.get("raw", "")):
+            for text, _ in recheck.audio_questions(body):
                 yield "audio", text
     else:
         for issue in recheck.issues(body):

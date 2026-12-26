@@ -81,6 +81,11 @@ def adapt(spec, payload, media):
         prompt = "\n".join(part["text"] for part in parts if part["type"] == "text")
         parts[:] = [{"type": "video", "video": frames},
                     {"type": "text", "text": "按所给顺序对应各帧，间隔可能不等。\n" + prompt}]
+    elif spec.get("image_layout") == "images_first" and len(parts) > 1 and parts[0]["type"] == "text":
+        # Some servers accept only a contiguous group of images. Keep the storyboard
+        # prompt and every original frame label, including the irregular timestamps.
+        labels = "\n".join(p["text"] for p in parts if p["type"] == "text")
+        parts[:] = [p for p in parts if p["type"] == "image_url"] + [{"type": "text", "text": labels}]
     if api != "responses":
         return payload
     content = []
@@ -97,6 +102,29 @@ def adapt(spec, payload, media):
     if "max_tokens" in spec:
         result["max_output_tokens"] = spec["max_tokens"]
     return result
+
+
+def truncated(reason):
+    return isinstance(reason, str) and reason.lower() in ("length", "max_tokens", "max_output_tokens")
+
+
+def _chat_text(message, structured):
+    if message.get("refusal") or message.get("role", "assistant") != "assistant":
+        raise ValueError("没有返回助手回答")
+    content = message["content"]
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise TypeError("模型没有返回文本")
+    parts = []
+    for part in content:
+        kind = part["type"]
+        if kind in ("reasoning", "thinking"):
+            continue
+        if kind not in ("text", "output_text") or not isinstance(part["text"], str):
+            raise ValueError("无法读取助手回答")
+        parts.append(part["text"])
+    return ("" if structured else "\n").join(parts)
 
 
 def output(spec, data):
@@ -120,4 +148,4 @@ def output(spec, data):
     choice = data["choices"][0]
     if choice.get("finish_reason") in ("content_filter", "tool_calls", "function_call"):
         raise ValueError("没有返回可用文本")
-    return choice["message"]["content"], choice.get("finish_reason")
+    return _chat_text(choice["message"], spec.get("structured")), choice.get("finish_reason")

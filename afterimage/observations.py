@@ -6,34 +6,74 @@ from .library import local_people
 _HEADER = re.compile(r"^[#*「【\s-]*(画面文字|画面|标签|需复核|推测|猜测)[」】* \t]*(?:[：:][ \t*]*|$|(?<=[」】]))")
 _SHOT = re.compile(r"^(?:[-* ]*镜头[一二三四五六七八九十\d]|[-* \[【]*图\d+|[\[【]?\d+(?:[.:]\d+)*(?:秒|s| *[-–—]))")
 _NUMBERED = re.compile(r"^[-* \[【]*图\s*\d+(?:\s*[-—–至~]\s*图?\d+)?[\]】* ]*[｜|]")
+_NEXT_SHOT = re.compile(r"^[-*# \[【]*(?:图\s*\d+(?:\s*[-—–至~]\s*图?\d+)?|镜头[一二三四五六七八九十\d]+"
+                        r"|第[一二三四五六七八九十\d]+个?镜头)"
+                        r"[\]】* ]*[：:｜|]")
+_DOUBT_TITLE = re.compile(
+    r"(?m)(?:^|(?<=[。！？]))[ \t#*「【\[-]*"
+    r"(?:(?:需要?|待)(?:复核|核对|确认|核实|复查)|建议复核|复核建议)"
+    r"(?:[ \t*」】\]]*[：:—–][ \t*]*|[」】\]][ \t*]*|[ \t*]*$)")
+_SCREEN_TEXT = re.compile(r"^[#*「【 \t-]*画面文字(?:[」】]|[* \t]*[：:])")
 _REFERS_BACK = re.compile(r"同前|同上|与(?:前|上).{0,4}(?:一致|相同)|构图不变")
 _GUESS = re.compile(r"可能是|疑似|似乎是|好像是|看起来像|推测|猜测|应该是|或许是|无法确认是否|不确定是否")
 UNCERTAIN = "有推测，仅保留在模型原文中"
 
 
-def shot_after_question(line):
+def in_literal(raw, offset):
+    """A sign can itself say '需复核'. Keep quoted words out of the review queue."""
+    prefix = raw[raw.rfind("\n", 0, offset) + 1:offset]
+    return (bool(_SCREEN_TEXT.match(prefix)) or prefix.count('"') % 2 == 1
+            or any(prefix.rfind(left) > prefix.rfind(right) for left, right in ("“”", "‘’")))
+
+
+def review_text(raw):
+    """Canonicalise explicit review headings only in a working copy of a new reply."""
+    raw = raw.replace("\r\n", "\n")
+
+    def heading(match):
+        if in_literal(raw, match.start()):
+            return match[0]
+        inline = match.start() and raw[match.start() - 1] != "\n"
+        return ("\n" if inline else "") + "需复核："
+
+    return _DOUBT_TITLE.sub(heading, raw)
+
+
+def shot_after_question(line, *, current=False):
     """A doubt can itself start with a frame number. Only a new shot row ends it."""
+    if current:
+        return _NEXT_SHOT.match(line) and not re.search(
+            r"[？?]|是否|能否|为何物|是什么|需确认|待核|疑点|不清|模糊|无法|难以|不明|不确定|不详", line)
     return _NUMBERED.match(line) and not re.search(r"[？?]|是否|能否|为何物|是什么|需确认|待核|疑点", line)
 
 
-def visual_text(raw):
+def visual_text(raw, *, current=False):
     """Keep legible text verbatim. Tags cannot supply a new object or location."""
+    if current:
+        raw = review_text(raw)
     sections = []
     mode = "画面"
     guessed = False
+    has_question = False
     raw = re.sub(r"</(画面文字|画面|标签|需复核)>", "\n", raw)
     raw = re.sub(r"<(画面文字|画面|标签|需复核)>", r"\n\1：", raw)
-    raw = re.sub(r"(?<=[。！？])\s*(标签[：:]|需复核[：:])", r"\n\1", raw)
+    # New headings are already separated above, except when inside screen text.
+    inline = r"(?<=[。！？])\s*(标签[：:])" if current else r"(?<=[。！？])\s*(标签[：:]|需复核[：:])"
+    raw = re.sub(inline, r"\n\1", raw)
     for line in raw.splitlines():
         line = line.strip()
         if heading := _HEADER.match(line):
             mode, line = heading[1], line[heading.end():].strip()
+            has_question = False
             if mode != "标签":
                 sections.append((mode, []))
         elif (mode in ("标签", "画面文字") and _SHOT.match(line)
-              or mode == "需复核" and shot_after_question(line)):
+              or mode == "需复核" and (not current or has_question)
+              and shot_after_question(line, current=current)):
             mode = "画面"
             sections.append((mode, []))
+        if mode == "需复核" and line:
+            has_question = True
         if not line or mode in ("标签", "需复核"):
             continue
         if mode in ("猜测", "推测"):

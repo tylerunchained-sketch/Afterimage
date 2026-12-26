@@ -6,9 +6,13 @@ import re
 from dataclasses import dataclass
 from itertools import pairwise
 
-from .observations import shot_after_question
+from .observations import in_literal, review_text, shot_after_question
+
+FORMAT = 2
 
 _HEADER = re.compile(r"(?<![无不])需复核[」】* \t]*[：:]?[ \t*]*\n?")
+_VISUAL_DOUBT = re.compile(r"看不清|无法辨认|无法辨识|模糊不清")
+_DECLINED = re.compile(r"^(?:不需要|不必|无需|无须)(?:再|进一步)?(?:复核|核对|确认|核实|复查)[。.!！\s*]*$")
 _NEGATED = re.compile(r"(?:没有|并无|无|未发现|不|不存在|未见|未出现)(?:任何|其他|特别|明显|重要|额外|的|再|进一步|[ \t])*\Z")
 _STOP = re.compile(r"\n\s*[#*「【-]*\s*(?:画面|标签)")
 _HEADING = re.compile(r"^[#*「【 -]*镜头[一二三四五六七八九十\d]+(?=[（(:：】*\s]|$)")
@@ -30,9 +34,17 @@ TOPICS = {"text": "画面文字", "action": "动作细节", "face": "表情视�
           "detail": "物件细节", "incomplete": "记录中断", "audio": "原声疑点"}
 
 
-def questions(raw):
+def _matches(pattern, raw, current):
+    return (m for m in pattern.finditer(raw) if not current or not in_literal(raw, m.start()))
+
+
+def _empty(text, current):
+    return not text or _EMPTY.fullmatch(text) or current and _DECLINED.fullmatch(text)
+
+
+def questions(raw, *, current=False):
     """Read only the doubt section, never the description of the following shot."""
-    matches = list(_HEADER.finditer(raw))
+    matches = list(_matches(_HEADER, raw, current))
     for i, header in enumerate(matches):
         if _NEGATED.search(raw[max(0, header.start()-30):header.start()]):
             continue
@@ -40,13 +52,13 @@ def questions(raw):
         text = _STOP.split(raw[header.end():end].strip(), maxsplit=1)[0].strip()
         lines = []
         for line in text.split("\n\n")[0].splitlines():
-            if lines and shot_after_question(line):
+            if lines and shot_after_question(line, current=current):
                 break
             if lines and _HEADING.match(line) and not (_HEADING.match(lines[0]) and _QUESTION.search(line)):
                 break
             lines.append(line)
         text = "\n".join(lines).strip()
-        if text and not _EMPTY.fullmatch(text):
+        if not _empty(text, current):
             yield text, header.start()
 
 
@@ -72,20 +84,42 @@ class Issue:
                     self.topic == "detail" and _SPECULATIVE.search(self.text))
 
 
-def issues(result):
-    if "输出未完" in result.get("flags", ()):
-        yield Issue("incomplete", "上一次的回答没有写完", -1)
+def _source(result):
+    # A queued follow-up must use the same parser as its first pass, even after an upgrade.
     raw = result.get("raw", "")
+    return review_text(raw) if result.get("review_format") == FORMAT else raw
+
+
+def _visual_issues(raw, *, current):
     found = False
-    for text, offset in questions(raw):
+    for text, offset in questions(raw, current=current):
         found = True
         for line in re.split(r"\n|[；;]", text):
-            if line.strip() and not _EMPTY.fullmatch(line.strip()):
+            if not _empty(line.strip(), current):
                 yield Issue(_topic(line), line.strip(), offset)
     if not found:
         for line in raw.splitlines():
-            if re.search(r"看不清|无法辨认|无法辨识|模糊不清", line) and not _HEADER.search(line):
+            if any(_matches(_VISUAL_DOUBT, line, current)) and not any(_matches(_HEADER, line, current)):
                 yield Issue(_topic(line), line, -1)
+
+
+def has_doubt(kind, raw):
+    """Use the planner's actual visual issues for the queue gate."""
+    if kind == "visual":
+        return any(_visual_issues(review_text(raw), current=True))
+    if kind == "audio":
+        raw = review_text(raw)
+    return any(questions(raw, current=kind == "audio")) or bool(re.search(r"看不清|听不清|无法辨认", raw))
+
+
+def audio_questions(result):
+    return questions(_source(result), current=result.get("review_format") == FORMAT)
+
+
+def issues(result):
+    if "输出未完" in result.get("flags", ()):
+        yield Issue("incomplete", "上一次的回答没有写完", -1)
+    yield from _visual_issues(_source(result), current=result.get("review_format") == FORMAT)
 
 
 def _numbers(pattern, text):
@@ -128,8 +162,9 @@ def plan(result, mode, start, end, times):
         return None
     edges = [start, *sorted({t for t in result.get("cuts", []) if start < t < end}), end]
     selected = set()
+    raw = _source(result)
     for issue in candidates:
-        hits = _locate(issue, result["raw"], edges, times)
+        hits = _locate(issue, raw, edges, times)
         if not hits or None in hits:
             selected = set(range(len(edges) - 1))
             break
