@@ -23,7 +23,7 @@ def in_literal(raw, offset):
     """A sign can itself say '需复核'. Keep quoted words out of the review queue."""
     prefix = raw[raw.rfind("\n", 0, offset) + 1:offset]
     return (bool(_SCREEN_TEXT.match(prefix)) or prefix.count('"') % 2 == 1
-            or any(prefix.rfind(left) > prefix.rfind(right) for left, right in ("“”", "‘’")))
+            or any(prefix.rfind(left) > prefix.rfind(right) for left, right in ("“”", "‘’", "「」", "『』")))
 
 
 def review_text(raw):

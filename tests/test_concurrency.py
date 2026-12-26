@@ -6,12 +6,13 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from unittest.mock import MagicMock, patch
 
 from afterimage import library as lib
-from afterimage import models, pipeline, reader, runtime, worker
+from afterimage import media, models, pipeline, reader, recheck, runtime, worker
 from afterimage.__main__ import doctor
 
 from .support import FilmCase
@@ -380,7 +381,9 @@ class ConcurrencyTests(FilmCase):
         engine.spec, engine.child, engine.url = spec, old, "http://127.0.0.1:8080"
 
         def replacement(*args, **kwargs):
-            engine.child = new
+            old.proc.poll.return_value = 1
+            engine.reset_if(old)
+            engine.spec, engine.child, engine.url = spec, new, "http://127.0.0.1:8081"
             raise models.ModelError("late reply")
 
         with patch.object(models, "_request", side_effect=replacement), self.assertRaises(models.ModelError):
@@ -418,6 +421,93 @@ class ConcurrencyTests(FilmCase):
         for prev, cur in pairwise(obs):
             self.assertAlmostEqual(prev["end"], cur["start"], places=3)
         self.assertFalse(self.db.execute("SELECT 1 FROM notes").fetchone())
+
+    def test_parallel_grouped_storyboards_keep_review_times_and_literal_signs(self):
+        path = self.film(audio=False)
+        lib.enqueue(self.db, path, "海岸", 1, media.inspect(path), subs=lib.SKIP, visual_type="storyboard")
+        later = threading.Event()
+
+        def segments(*args, **kwargs):
+            yield 0, 1.5, [(.2, jpeg("blue")), (1.1, jpeg("green"))], {"cuts": [.85]}
+            yield 1.5, 4, [(1.8, jpeg("red")), (3.2, jpeg("purple"))], {"cuts": [3.]}
+
+        def handle(idx, body):
+            if " 1.500 " in _prompt_text(body):
+                if not later.wait(3):
+                    return 500, ""
+                return 200, [{"type": "text", "text": "图1：杯子。"},
+                             {"type": "reasoning", "text": "不应入库"},
+                             {"type": "output_text", "text": "待确认：图2手指是否碰到杯子？"}]
+            later.set()
+            return 200, "画面文字：需复核：设备编号"
+
+        srv = _ThreadedServer(handle)
+        self.addCleanup(srv.close)
+        models.save(self.home, {"visual": {"model": "fixture", "base_url": srv.url, "concurrency": 2,
+                                           "image_layout": "images_first", "prompt_style": "concise"}})
+        lib.put(self.db, "intent", "run")
+        item = lib.claim(self.db)
+        with patch.object(pipeline, "windows", segments):
+            pipeline.process(self.db, self.home, item, models.Engine(), lambda **kw: None)
+        lib.finish(self.db, item, "done")
+        self.assertEqual(len(srv.calls), 2)
+        for body in srv.calls:
+            parts = body["messages"][-1]["content"]
+            self.assertEqual([p["type"] for p in parts], ["image_url", "image_url", "text"])
+            self.assertIn("覆盖到最后一图", _prompt_text(body))
+        self.assertTrue(any("图2（片段内1.700秒）" in _prompt_text(body) for body in srv.calls))
+        rows = [json.loads(r[0]) for r in self.db.execute("SELECT body FROM notes ORDER BY n")]
+        self.assertEqual(rows[0]["raw"], "图1：杯子。\n待确认：图2手指是否碰到杯子？")
+        self.assertEqual(rows[0]["visible"], "图1：杯子。")
+        self.assertEqual(rows[1]["visible"], "画面文字：需复核：设备编号")
+        self.assertEqual(rows[1]["flags"], [])
+        job, = self.db.execute("SELECT * FROM jobs WHERE parent IS NOT NULL")
+        self.assertEqual(recheck.pending_plan(self.db, {**job, "mode": "standard"}),
+                         {"ranges": [[.85, 1.5]], "topics": ["action"]})
+
+    def test_staggered_timeouts_wait_for_siblings_then_restart_once(self):
+        engine = models.Engine()
+        spec = {"model": "fixture", "command": ["fixture.exe", "{port}"], "concurrency": 2}
+        old, new = MagicMock(), MagicMock()
+        old.proc.poll.return_value = new.proc.poll.return_value = None
+        engine.spec, engine.child, engine.url = spec, old, "http://127.0.0.1:8080"
+        busy, finish, waiting = threading.Event(), threading.Event(), threading.Event()
+
+        def select(*args):
+            if engine.child is None:
+                engine.spec, engine.child, engine.url = spec, new, "http://127.0.0.1:8081"
+
+        def send(url, *args, **kwargs):
+            if ":8081/" in url:
+                return b'{"choices":[{"message":{"content":"recovered"}}]}'
+            if not busy.is_set():
+                busy.set()
+                if not finish.wait(5):
+                    raise AssertionError("stalled test worker")
+            raise TimeoutError
+
+        def ask(check=lambda: None, restart=False):
+            return engine.ask(spec, "audio", 0, 1, b"wav", check, restart_on_error=restart)
+
+        with (patch.object(models, "_request", side_effect=send),
+              patch.object(engine, "select", side_effect=select), ThreadPoolExecutor(2) as pool):
+            slow = pool.submit(ask)
+            try:
+                self.assertTrue(busy.wait(3))
+                with self.assertRaises(TimeoutError):
+                    ask(restart=True)
+                old.close.assert_not_called()
+                # The next retry cannot keep the unhealthy instance busy.
+                retry = pool.submit(ask, waiting.set)
+                self.assertTrue(waiting.wait(3))
+                self.assertFalse(retry.done())
+            finally:
+                finish.set()
+            with self.assertRaises(TimeoutError):
+                slow.result(3)
+            self.assertEqual(retry.result(3)["raw"], "recovered")
+        old.close.assert_called_once()
+        new.close.assert_not_called()
 
     def test_reset_if_closes_failed_child_only_once(self):
         engine = models.Engine()

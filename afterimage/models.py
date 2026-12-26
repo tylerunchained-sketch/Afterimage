@@ -289,11 +289,15 @@ class Engine:
         self.child = self.spec = self.url = None
         self.meter = meter or Meter()
         self.load_time = 0.
-        self._lock = threading.RLock()
+        self._state = threading.Condition()
         self._in_use = 0
+        self._restart_pending = False
 
     def close(self):
-        with self._lock:
+        with self._state:
+            self._in_use = 0
+            self._restart_pending = False
+            self._state.notify_all()
             if self.child:
                 child, self.child = self.child, None
                 self.meter.tick(child)
@@ -302,13 +306,18 @@ class Engine:
 
     def reset_if(self, expected_child):
         """Close the managed child only if it is still the same failed instance."""
-        with self._lock:
-            if (expected_child is not None and self.child is expected_child
-                    and (not self._in_use or expected_child.proc.poll() is not None)):
+        with self._state:
+            if expected_child is None or self.child is not expected_child:
+                return
+            if self._in_use and expected_child.proc.poll() is None:
+                # Stop sending new work until another reply proves the server
+                # is healthy or the remaining requests have all failed.
+                self._restart_pending = True
+            else:
                 self.close()
 
     def select(self, spec, check, kind="visual"):
-        with self._lock:
+        with self._state:
             if spec == self.spec and (not self.child or self.child.proc.poll() is None):
                 validate({kind: spec})
                 return
@@ -358,12 +367,19 @@ class Engine:
     def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general",
             restart_on_error=False):
         payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type)
-        with self._lock:
+        with self._state:
+            while self._restart_pending:
+                check()
+                if self.child.proc.poll() is not None:
+                    self.close()
+                    break
+                self._state.wait(.15)
             check()
             self.select(spec, check, kind)
             url = self.url
             child = self.child
-            self._in_use += 1
+            if child:
+                self._in_use += 1
         failed = False
         try:
             return self._infer(spec, kind, start, end, media, payload, check, url, child)
@@ -374,10 +390,14 @@ class Engine:
             failed = True
             raise
         finally:
-            with self._lock:
-                self._in_use -= 1
-                if failed and child and (restart_on_error or child.proc.poll() is not None):
-                    self.reset_if(child)
+            with self._state:
+                if child and self.child is child:
+                    self._in_use -= 1
+                    if not failed and self._restart_pending:
+                        self._restart_pending = False
+                        self._state.notify_all()
+                    elif failed and (restart_on_error or self._restart_pending or child.proc.poll() is not None):
+                        self.reset_if(child)
 
     def _infer(self, spec, kind, start, end, media, payload, check, url, child):
         payload = providers.adapt(spec, payload, media)
