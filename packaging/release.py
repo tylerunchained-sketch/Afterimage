@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from windows import ROOT, __version__, freeze
 
-FILES = ("afterimage", "docs", "packaging", "skills", "tests", "Afterimage.cmd",
+FILES = ("afterimage", "docs", "packaging", "prompts", "skills", "tests", "Afterimage.cmd",
          "requirements.txt", "LICENSE", "README.md", ".gitignore", ".gitattributes")
 
 
@@ -25,7 +25,8 @@ def check_source(archive):
     for name in names:
         if name.endswith("/") or name in ("docs/progress.png", "docs/library.png", "docs/queue.png", "docs/board.png"):
             continue
-        if name != "LICENSE" and not name.endswith((".md", ".py", ".yaml", ".cmd", ".spec",
+        prompt = posixpath.dirname(name) == "prompts" and name.endswith(".json")
+        if not prompt and name != "LICENSE" and not name.endswith((".md", ".py", ".yaml", ".cmd", ".spec",
                                                     ".txt", ".gitignore", ".gitattributes")):
             raise ValueError(f"Unexpected source file: {name}")
         text = archive.read(name).decode("utf8")
@@ -81,7 +82,7 @@ def main():
                 continue
             if member.startswith("skills/afterimage/"):
                 bundle.writestr(member.removeprefix("skills/"), archive.read(member))
-            if member.startswith(("docs/", "skills/", "afterimage/", "packaging/")) or member in (
+            if member.startswith(("docs/", "prompts/", "skills/", "afterimage/", "packaging/")) or member in (
                     "LICENSE", "README.md", "requirements.txt"):
                 archive.extract(member, app)
     shutil.copyfile(source, app / source.name)

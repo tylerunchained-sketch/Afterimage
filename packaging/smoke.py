@@ -57,7 +57,14 @@ def verify(folder, work):
             if process.poll() is None:
                 process.terminate()
     print("First launch, guide and quit OK", flush=True)
-    models.save(home, fixture(work))
+    cfg = fixture(work)
+    packs = sorted((folder / "prompts").glob("*.json"))
+    assert packs, "Missing external visual prompt examples"
+    for path in packs:
+        cfg["visual"] = dict(cfg["visual"], prompt_files={"fixture": str(path)})
+        models.save(home, cfg)
+        prompt = cli("doctor")["models"]["visual"]
+        assert prompt["prompt_file"] == path.name
     film = work / "海岸 01.mkv"
     sub = film.with_suffix(".srt")
     sub.write_text("1\n00:00:00,120 --> 00:00:02,100\n窗外在下雨\n", encoding="utf8")
@@ -80,6 +87,7 @@ def verify(folder, work):
     assert cli("query", "--title", "海岸", "--through", "1@00:01", "--search", "窗外")["items"] == []
     assert cli("query", *scope, "--search", "窗外")["items"]
     item = cli("query", *scope, "--layer", "visual")["items"][0]
+    assert cli("get", item["ref"], *scope)["items"][0]["evidence"]["prompt_pack"] == prompt["prompt_pack"]
     assert cli("query", *scope, "--layer", "audio")["items"]
     output = work / "核对.jpg"
     cli("board", item["ref"], *scope, "--out", output)

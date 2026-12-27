@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from . import __version__, annotations as user, attention, library as lib, media, models, reader, worker
+from . import __version__, annotations as user, attention, library as lib, media, models, reader, visual_prompts, worker
 
 READ = ("works", "coverage", "versions", "query", "get", "context", "compare", "shots", "board",
         "frame", "sequence", "listen", "checks", "cast", "portraits")
@@ -230,9 +230,15 @@ def doctor(home, cfg=None):
             continue
         spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
         if spec:
+            path = visual_prompts.selected(spec) if kind == "visual" else None
+            if path:
+                spec = models.mount(spec)
             models.validate({kind: spec}, files=True)
             result["models"][kind] = {"model": spec["model"], "managed": "command" in spec,
                                       "concurrency": spec.get("concurrency", 1)}
+            if path:
+                result["models"][kind].update(prompt_file=Path(path).name,
+                                              prompt_pack=spec["_visual_pack"].fingerprint())
     result["ready"] = bool(result["ffmpeg"] and result["ffprobe"] and
                            {"visual", "audio"} <= result["models"].keys() | set(result["deferred"]))
     return result

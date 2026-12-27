@@ -30,7 +30,7 @@ def resolve(cfg, kind):
     spec = cfg.get(kind) or (cfg.get("audio") if kind == "asr" else None)
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
-    return spec
+    return models.mount(spec) if kind == "visual" else spec
 
 
 def _subtitles(db, item, check):
@@ -90,13 +90,13 @@ def doubts(kind, result):
     return flags
 
 
-def observe(engine, spec, kind, start, end, payload, check, *, review=False, visual_type="general"):
+def observe(engine, spec, kind, start, end, payload, check, *, review=False, visual_type="general", visual_focus=None):
     """Bound retries per window. A retry never writes a second record for the same input."""
     for attempt in range(3):
         check()
         try:
             result = engine.ask(spec, kind, start, end, payload, check, review=review, visual_type=visual_type,
-                                restart_on_error=attempt == 1)
+                                visual_focus=visual_focus, restart_on_error=attempt == 1)
             result["attempts"] = attempt + 1
             return result
         except PermissionError:
@@ -150,18 +150,26 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, vi
         return {"raw": text, "method": "signal", "elapsed": 0, **facts, "flags": []}
     if not spec:
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
+    focus = None
     if "detail_at" in facts and visual_type not in lib.STORY_TYPES:
-        visual_type = "detail"
+        focus = "detail"
     elif visual_type == "animation" and facts.get("changes") and (
             facts.get("cuts") or len(facts["changes"]) > 1):
-        visual_type = "motion"
-    result = observe(engine, spec, kind, a, b, payload, check, review=review, visual_type=visual_type)
+        focus = "motion"
+    if kind == "visual":
+        spec = models.mount(spec)
+        if focus and not spec.get("_visual_pack"):
+            visual_type, focus = focus, None
+    result = observe(engine, spec, kind, a, b, payload, check, review=review,
+                     visual_type=visual_type, visual_focus=focus)
     result.update(facts, method="model")
     if kind in ("visual", "audio"):
         result["review_format"] = recheck.FORMAT
     result["flags"] = doubts(kind, result)
     if kind == "visual":
-        result["visual_prompt"] = visual_type
+        result["visual_prompt"] = focus or visual_type
+        if pack := spec.get("_visual_pack"):
+            result["prompt_pack"] = pack.fingerprint()
         text, guessed = visual_text(result["raw"], current=True)
         # Preserve literal review headings in OCR even on readers with the old fallback.
         if text != result["raw"] or "需复核" in result["raw"]:
@@ -365,18 +373,19 @@ def process(db, home, item, engine, check):
     visual_type = "general"
     if kind == "visual":
         visual_type = json.loads(item["info"]).get("visual_type", "general")
+        pack = spec.get("_visual_pack")
         if not prior or prior.get("sampling", {}).get("display"):
             params["display"] = True
-        if prior and "visual_type" not in prior:
+        if prior and "visual_type" not in prior and not pack:
             # An interrupted 0.2.0 run continues with its exact prompt and sampling.
             visual_type = "legacy"
         else:
             provenance["visual_type"] = visual_type
             if not review:
                 params.update(detail=True, changes=True)
-                if visual_type not in lib.STORY_TYPES:
+                if not pack and visual_type not in lib.STORY_TYPES:
                     provenance["detail_prompt"] = lib.key(models.VISUAL["detail"])
-                if visual_type == "animation":
+                if not pack and visual_type == "animation":
                     provenance["motion_prompt"] = lib.key(models.VISUAL["motion"])
             if focus:
                 provenance["focus"] = focus
@@ -388,7 +397,8 @@ def process(db, home, item, engine, check):
             models.validate({kind: spec}, files=True)
         prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review,
                                       visual_type=visual_type)
-        provenance.update(models.identify(spec, previous=prior.get("config")), prompt=lib.key(prompt["messages"]))
+        provenance.update(models.identify(spec, previous=prior.get("config"), visual_type=visual_type,
+                                          review=review), prompt=lib.key(prompt["messages"]))
     boundaries = set()
     if kind == "visual":
         boundaries = _boundaries(db, item["id"])

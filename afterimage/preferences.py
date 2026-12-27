@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import api_keys, media, models, providers
+from . import api_keys, media, models, providers, visual_prompts
 from . import library as lib
 from .ui import background, box, button, combo, error, label, panel
 
@@ -179,6 +179,8 @@ class ConnectionDialog(QDialog):
             elif source in self.presets:
                 raise ValueError("该服务需要 API Key 或环境变量。")
         result["model"] = model
+        if self.role == "visual" and "prompt_files" in self.previous:
+            result["prompt_files"] = self.previous["prompt_files"].copy()
         if source in ("custom", "managed") and self.role != "visual" and self.api.currentData() == "chat":
             if self.structured.isChecked():
                 result["structured"] = True
@@ -240,12 +242,17 @@ class ModelPage(QWidget):
         self.probe_button = button("小样本试跑", self.pick_probe)
         self.note = label("", "muted", True)
         self.rows = {}
+        self.prompt_name = label("", "muted")
+        self.prompt_pick = button("选择文件…", self.choose_prompt)
+        self.prompt_clear = button("恢复内置", lambda: self.choose_prompt(reset=True), "link")
         lines = []
         for name, role in KINDS:
             state = label("", "muted")
             pause = button("暂缓", lambda k=role: self.defer(k), "link")
             self.rows[role] = state, pause
             lines.append(box(label(name), state, None, pause, button("配置…", lambda k=role: self.setup(k))))
+            if role == "visual":
+                lines.append(box(label("画面提示词"), self.prompt_name, None, self.prompt_clear, self.prompt_pick))
         top = panel(box(label("分析来源", "h2"), label("本地模型 / 云端 API", "muted"), None, self.probe_button), *lines,
                     label("文本字幕在本机读取。听写只用于明确选择听写的影片。暂缓保留进度，恢复后可补做。", "muted", True))
         controls = box(button("高级设置  ▾", self.toggle_editor, "link"), None,
@@ -284,9 +291,20 @@ class ModelPage(QWidget):
             cfg = models.validate(json.loads(self.editor.toPlainText()))
         except ValueError as exc:
             self.note.setText(str(exc))
+            self.prompt_name.setText("请修复高级设置")
+            self.prompt_name.setToolTip("")
+            self.prompt_pick.setEnabled(False)
+            self.prompt_clear.setEnabled(False)
             for state, _ in self.rows.values():
                 state.setText("请修复高级设置")
             return False
+        visual = cfg.get("visual", {})
+        path = visual_prompts.selected(visual)
+        name = Path(path).name if path else ("内置" if visual else "先配置画面模型")
+        self.prompt_name.setText(name if len(name) < 46 else name[:42] + "…")
+        self.prompt_name.setToolTip(path or "为当前画面模型选择提示词文件。切换模型 ID 时自动切换。")
+        self.prompt_pick.setEnabled(bool(visual))
+        self.prompt_clear.setEnabled(bool(path))
         for role, (state, pause) in self.rows.items():
             spec = cfg.get(role)
             text = "沿用声音模型" if role == "asr" and cfg.get("audio") else "尚未设置"
@@ -306,6 +324,27 @@ class ModelPage(QWidget):
             state.setToolTip(text)
         self.note.setText("草稿尚未保存。试跑和队列仍使用已保存的设置。")
         return True
+
+    def choose_prompt(self, *, reset=False):
+        """Change just this model's binding, including for custom managed commands."""
+        try:
+            cfg = models.validate(json.loads(self.editor.toPlainText()))
+            spec = cfg["visual"]
+            paths = spec.setdefault("prompt_files", {})
+            if reset:
+                paths.pop(spec["model"], None)
+                if not paths:
+                    del spec["prompt_files"]
+            else:
+                path, _ = QFileDialog.getOpenFileName(self, "选择画面提示词文件",
+                                                     paths.get(spec["model"], ""), "提示词文件 (*.json)")
+                if not path:
+                    return
+                paths[spec["model"]] = path
+                models.mount(spec)
+            self.editor.setPlainText(json.dumps(cfg, indent=2, ensure_ascii=False))
+        except ValueError as exc:
+            error(self, exc)
 
     def edit(self, role, *, pause=False):
         cfg = models.validate(json.loads(self.editor.toPlainText()))
@@ -360,6 +399,8 @@ class ModelPage(QWidget):
         for name, kind in KINDS:
             spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
             if kind not in models.deferred(cfg) and spec and spec.get("allow_remote") and "base_url" in spec:
+                if kind == "visual" and (path := visual_prompts.selected(spec)):
+                    name += f"（含 {Path(path).name} 的提示词）"
                 remote.append(f"{name} → {spec['base_url']}")
         if remote and QMessageBox.question(
                 self, "机器外的服务", "试跑和队列会把对应的取样图或原声片段发往以下地址。确认保存？\n\n"
