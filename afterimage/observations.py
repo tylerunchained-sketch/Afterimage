@@ -9,6 +9,7 @@ _NUMBERED = re.compile(r"^[-* \[【]*图\s*\d+(?:\s*[-—–至~]\s*图?\d+)?[\]
 _NEXT_SHOT = re.compile(r"^[-*# \[【]*(?:图\s*\d+(?:\s*[-—–至~]\s*图?\d+)?|镜头[一二三四五六七八九十\d]+"
                         r"|第[一二三四五六七八九十\d]+个?镜头)"
                         r"[\]】* ]*[：:｜|]")
+_TEXT_QUESTION = re.compile(r"(?:小字|文字|字幕|标牌|招牌|字样)的?(?:内容|原文|写法)[。.]?")
 _DOUBT_TITLE = re.compile(
     r"(?m)(?:^|(?<=[。！？]))[ \t#*「【\[-]*"
     r"(?:(?:需要?|待)(?:复核|核对|确认|核实|复查)|建议复核|复核建议)"
@@ -42,7 +43,12 @@ def review_text(raw):
 def shot_after_question(line, *, current=False):
     """A doubt can itself start with a frame number. Only a new shot row ends it."""
     if current:
-        return _NEXT_SHOT.match(line) and not re.search(
+        shot = _NEXT_SHOT.match(line)
+        # In a review list, a bare text label still asks what was written.
+        # A line that actually supplies the wording starts a new observation.
+        if not shot or _TEXT_QUESTION.fullmatch(line[shot.end():].strip()):
+            return False
+        return not re.search(
             r"[？?]|是否|能否|为何物|是什么|需确认|待核|疑点|不清|模糊|无法|难以|不明|不确定|不详", line)
     return _NUMBERED.match(line) and not re.search(r"[？?]|是否|能否|为何物|是什么|需确认|待核|疑点", line)
 

@@ -466,6 +466,15 @@ class ConcurrencyTests(FilmCase):
                          {"ranges": [[.85, 1.5]], "topics": ["action"]})
 
     def test_staggered_timeouts_wait_for_siblings_then_restart_once(self):
+        self._check_pending_restart("timeout")
+
+    def test_pending_restart_is_cancelled_by_a_slow_success(self):
+        self._check_pending_restart("success")
+
+    def test_pause_while_waiting_for_restart_retires_only_the_failed_instance(self):
+        self._check_pending_restart("pause")
+
+    def _check_pending_restart(self, outcome):
         engine = models.Engine()
         spec = {"model": "fixture", "command": ["fixture.exe", "{port}"], "concurrency": 2}
         old, new = MagicMock(), MagicMock()
@@ -484,10 +493,21 @@ class ConcurrencyTests(FilmCase):
                 busy.set()
                 if not finish.wait(5):
                     raise AssertionError("stalled test worker")
+                if outcome == "pause":
+                    raise lib.Interrupted
+                if outcome == "success":
+                    return b'{"choices":[{"message":{"content":"slow reply"}}]}'
+            elif waiting.is_set():
+                return b'{"choices":[{"message":{"content":"reused"}}]}'
             raise TimeoutError
 
         def ask(check=lambda: None, restart=False):
             return engine.ask(spec, "audio", 0, 1, b"wav", check, restart_on_error=restart)
+
+        def check_waiter():
+            waiting.set()
+            if outcome == "pause" and finish.is_set():
+                raise lib.Interrupted
 
         with (patch.object(models, "_request", side_effect=send),
               patch.object(engine, "select", side_effect=select), ThreadPoolExecutor(2) as pool):
@@ -498,16 +518,50 @@ class ConcurrencyTests(FilmCase):
                     ask(restart=True)
                 old.close.assert_not_called()
                 # The next retry cannot keep the unhealthy instance busy.
-                retry = pool.submit(ask, waiting.set)
+                retry = pool.submit(ask, check_waiter)
                 self.assertTrue(waiting.wait(3))
                 self.assertFalse(retry.done())
             finally:
                 finish.set()
-            with self.assertRaises(TimeoutError):
-                slow.result(3)
-            self.assertEqual(retry.result(3)["raw"], "recovered")
-        old.close.assert_called_once()
+            if outcome == "success":
+                self.assertEqual(slow.result(3)["raw"], "slow reply")
+                self.assertEqual(retry.result(3)["raw"], "reused")
+                self.assertIs(engine.child, old)
+                old.close.assert_not_called()
+            elif outcome == "pause":
+                for future in (slow, retry):
+                    with self.assertRaises(lib.Interrupted):
+                        future.result(3)
+                self.assertIsNone(engine.child)
+                old.close.assert_called_once()
+            else:
+                with self.assertRaises(TimeoutError):
+                    slow.result(3)
+                self.assertEqual(retry.result(3)["raw"], "recovered")
+                old.close.assert_called_once()
+        self.assertFalse(engine._restart_pending)
+        self.assertEqual(engine._in_use, 0)
         new.close.assert_not_called()
+
+    def test_ordinary_pause_keeps_healthy_service_but_denial_cannot_clear_a_restart(self):
+        spec = {"model": "fixture", "command": ["fixture.exe", "{port}"], "concurrency": 2}
+        engine = models.Engine()
+        child = MagicMock()
+        child.proc.poll.return_value = None
+        engine.spec, engine.child, engine.url = spec, child, "http://127.0.0.1:8080"
+        with patch.object(models, "_request", side_effect=lib.Interrupted), self.assertRaises(lib.Interrupted):
+            engine.ask(spec, "audio", 0, 1, b"wav", lambda: None, restart_on_error=True)
+        child.close.assert_not_called()
+
+        def denied(*args, **kwargs):
+            engine.reset_if(child)
+            child.close.assert_not_called()
+            raise PermissionError
+
+        with patch.object(models, "_request", side_effect=denied), self.assertRaises(PermissionError):
+            engine.ask(spec, "audio", 0, 1, b"wav", lambda: None)
+        child.close.assert_called_once()
+        self.assertIsNone(engine.child)
 
     def test_reset_if_closes_failed_child_only_once(self):
         engine = models.Engine()

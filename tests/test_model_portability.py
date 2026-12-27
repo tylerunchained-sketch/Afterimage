@@ -117,6 +117,22 @@ class ReplyTests(TestCase):
         with self.assertRaises(models.ModelError), patch("time.sleep"):
             self.analyze("部分文字", refusal="不能回答")
 
+    def test_visual_blocks_keep_their_boundaries_with_a_redundant_schema_setting(self):
+        blocks = [{"type": "text", "text": "图1：桌上有杯子"},
+                  {"type": "output_text", "text": "待确认：图2手指是否碰到杯沿？"}]
+        out = self.analyze(blocks, structured=True)
+        self.assertEqual(out["raw"], "图1：桌上有杯子\n待确认：图2手指是否碰到杯沿？")
+        self.assertEqual(out["visible"], "图1：桌上有杯子")
+        self.assertEqual(out["flags"], ["辨识疑点"])
+
+    def test_bare_text_question_does_not_consume_the_next_observation(self):
+        raw = "图1：桌上有卡片。\n待确认：\n图1：手指是否接触卡片？\n图2：小字内容\n图3：小字内容是“入口”。"
+        out = self.analyze(raw)
+        self.assertEqual(out["raw"], raw)
+        self.assertEqual(out["visible"], "图1：桌上有卡片。\n图3：小字内容是“入口”。")
+        self.assertEqual(recheck.plan(out, "standard", 15, 17, [15.02, 16.33, 16.8]),
+                         {"ranges": [[15, 16], [16, 17]], "topics": ["action", "text"]})
+
     def test_truncation_is_not_a_malformed_schema_retry(self):
         for finish in ("max_tokens", "length", "MAX_TOKENS", "max_output_tokens"):
             out = self.analyze('{"声音":"脚步', "audio", structured=True, finish=finish)

@@ -127,7 +127,7 @@ def _chat_text(message, structured):
     return ("" if structured else "\n").join(parts)
 
 
-def output(spec, data):
+def output(spec, data, *, kind=None):
     api = spec.get("api", "chat")
     if api in ("transcriptions", "deepseek_asr"):
         if data.get("error") or not isinstance(data.get("text"), str):
@@ -148,4 +148,5 @@ def output(spec, data):
     choice = data["choices"][0]
     if choice.get("finish_reason") in ("content_filter", "tool_calls", "function_call"):
         raise ValueError("没有返回可用文本")
-    return _chat_text(choice["message"], spec.get("structured")), choice.get("finish_reason")
+    structured = spec.get("structured") and kind != "visual"
+    return _chat_text(choice["message"], structured), choice.get("finish_reason")

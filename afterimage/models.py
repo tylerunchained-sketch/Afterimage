@@ -380,23 +380,27 @@ class Engine:
             child = self.child
             if child:
                 self._in_use += 1
-        failed = False
+        succeeded = restart = False
         try:
-            return self._infer(spec, kind, start, end, media, payload, check, url, child)
+            result = self._infer(spec, kind, start, end, media, payload, check, url, child)
+            succeeded = True
+            return result
         except PermissionError:
             raise
         except (OSError, http.client.HTTPException, ModelError):
+            restart = restart_on_error
             check()
-            failed = True
             raise
         finally:
             with self._state:
                 if child and self.child is child:
                     self._in_use -= 1
-                    if not failed and self._restart_pending:
+                    # Cancellation cannot vouch for a child already awaiting a
+                    # restart. Only an actual answer can clear that decision.
+                    if succeeded and self._restart_pending:
                         self._restart_pending = False
                         self._state.notify_all()
-                    elif failed and (restart_on_error or self._restart_pending or child.proc.poll() is not None):
+                    elif not succeeded and (restart or self._restart_pending or child.proc.poll() is not None):
                         self.reset_if(child)
 
     def _infer(self, spec, kind, start, end, media, payload, check, url, child):
@@ -412,7 +416,7 @@ class Engine:
             self.meter.tick(child)
         try:
             data = json.loads(buf)
-            text, finish = providers.output(spec, data)
+            text, finish = providers.output(spec, data, kind=kind)
             raw = text
             if spec.get("structured") and kind != "visual" and not providers.truncated(finish):
                 text = json.loads(raw)["声音" if kind == "audio" else "听写"]
