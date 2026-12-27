@@ -99,6 +99,8 @@ def adapt(spec, payload, media):
             content.append({"type": "input_text", "text": part["text"]})
     result = {"model": spec["model"], "input": [{"role": "user", "content": content}],
               "store": False, **spec.get("options", {})}
+    if payload["messages"][0]["role"] == "system":
+        result["input"].insert(0, payload["messages"][0])
     if "max_tokens" in spec:
         result["max_output_tokens"] = spec["max_tokens"]
     return result

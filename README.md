@@ -2,7 +2,7 @@
 
 **用一句话找回电影、动画和剧集里的镜头，和本地 Agent 一起核对画面、原声与字幕。**
 
-[下载 Windows x64 版](https://github.com/tylerunchained-sketch/Afterimage/releases) · [使用手册](docs/guide.md) · [接入模型](docs/models.md) · [Agent Skill](skills/afterimage/SKILL.md) · [第一次使用](#第一次使用) · [测试环境与显存占用](#测试环境与显存占用)
+[下载 Windows x64 正式版](https://github.com/tylerunchained-sketch/Afterimage/releases/latest) · [使用手册](docs/guide.md) · [接入模型](docs/models.md) · [Agent Skill](skills/afterimage/SKILL.md) · [第一次使用](#第一次使用) · [测试环境与显存占用](#测试环境与显存占用)
 
 > 我只看到第二集。说「这是今天最后一班车了」的时候，镜头有没有跟着列车走？
 
@@ -63,13 +63,13 @@ Afterimage 把本机视频整理成带原片时间的记录。你可以自己查
 
 **模型服务支持同时处理多个请求时**，可以在[高级设置中开启并发](docs/models.md#并发处理片段)。例如，让画面模型同时看两个片段，声音仍逐段处理。结果按原片时间保存。默认每次只发一个请求，使用云端前请先核对限流和计费。
 
-**换画面模型时**，可以在 **模型设置 → 画面提示词 → 选择文件…** 给当前模型配一份独立的 JSON。保存后切换模型 ID，提示词也跟着切换。未绑定的模型沿用内置提示。随附的 [Muse-Glimmer 1.5 提示词](prompts/muse-glimmer-1.5-30b-zh.json) 可以复制到模型旁边单独修改。建议先用同一段素材[对照试跑](docs/models.md#让画面提示词随模型切换)。
+**画面和声音提示词可以分别替换。** 在 **模型设置** 找到 **画面提示词** 或 **声音提示词**，点 **选择文件…**，检查并保存。切换模型 ID 时，提示词也跟着切换。未绑定的模型沿用内置提示。可以复制[画面示例](prompts/muse-glimmer-1.5-30b-zh.json)或[声音示例](prompts/audio/listening-zh.json)单独修改。让 Agent 定制时，请它读[画面与声音提示词编写指南](skills/afterimage/references/prompts.md)，再用同一段素材试跑。
 
 **没有独立显卡也能用。** 可以只用云端 API 处理新片，也可以只在本机读文本字幕。使用自己的服务账户，资料库仍保存在本机。想在本机跑模型，可以先看[测试环境与显存占用](#测试环境与显存占用)。
 
 ## 第一次使用
 
-1. **下载 Windows x64 版。** 在 Releases 的 Assets 中找以 `-windows-x64.zip` 结尾的文件，完整解压到本机文件夹，双击 **Afterimage.exe**。保留同目录下的 `_internal`、`afterimage` 和 `skills`。GitHub 自动生成的 **Source code** 是源码包，运行方式见[开发环境](docs/guide.md#另建开发环境)。
+1. **下载 Windows x64 版。** 在 Releases 的 Assets 中找以 `-windows-x64.zip` 结尾的文件，完整解压到本机文件夹，双击 **Afterimage.exe**。保留同目录下的 `_internal`、`afterimage`、`prompts` 和 `skills`。GitHub 自动生成的 **Source code** 是源码包，运行方式见[开发环境](docs/guide.md#另建开发环境)。
 2. **先试一小段。** Windows 包已含 Python 运行环境。导入新片需要另装 [FFmpeg 和 FFprobe](https://ffmpeg.org/download.html#build-windows)，让两条命令在 PATH 可用。在 **模型设置** 分别给画面、声音和听写选择本机模型或云端 API。可以混用 OpenAI、DeepSeek、Gemini、千问、Groq 和[自定义服务](docs/models.md)，暂时不用的项目可以稍后补做。保存后点 **小样本试跑**。云端服务会收到对应的取样图片或原声片段。
 3. **拖入视频，核对音轨和字幕。** 选“标准”，加入队列，点 **开始处理**。缺字幕时可以标记缺失继续。处理完，在 **影视资料** 填写 **本次看到**。看完两集填 `2`，第三集只看到 12 分 30 秒填 `3@12:30`。
 4. **自己查，或接着聊。** 点 **找镜头** 输入你记得的画面。点左侧 **接入 Agent**，把指引交给可信的本地 Agent。进入新对话请重新说明作品名和进度。关闭面板和模型后，已有图文仍可查。

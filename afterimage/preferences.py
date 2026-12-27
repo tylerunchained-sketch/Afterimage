@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import api_keys, media, models, providers, visual_prompts
+from . import api_keys, media, models, prompt_files, providers, skill
 from . import library as lib
 from .ui import background, box, button, combo, error, label, panel
 
@@ -179,7 +179,7 @@ class ConnectionDialog(QDialog):
             elif source in self.presets:
                 raise ValueError("该服务需要 API Key 或环境变量。")
         result["model"] = model
-        if self.role == "visual" and "prompt_files" in self.previous:
+        if self.role in models.PACKS and "prompt_files" in self.previous:
             result["prompt_files"] = self.previous["prompt_files"].copy()
         if source in ("custom", "managed") and self.role != "visual" and self.api.currentData() == "chat":
             if self.structured.isChecked():
@@ -242,17 +242,22 @@ class ModelPage(QWidget):
         self.probe_button = button("小样本试跑", self.pick_probe)
         self.note = label("", "muted", True)
         self.rows = {}
-        self.prompt_name = label("", "muted")
-        self.prompt_pick = button("选择文件…", self.choose_prompt)
-        self.prompt_clear = button("恢复内置", lambda: self.choose_prompt(reset=True), "link")
+        self.prompt_rows = {}
         lines = []
         for name, role in KINDS:
             state = label("", "muted")
             pause = button("暂缓", lambda k=role: self.defer(k), "link")
             self.rows[role] = state, pause
             lines.append(box(label(name), state, None, pause, button("配置…", lambda k=role: self.setup(k))))
-            if role == "visual":
-                lines.append(box(label("画面提示词"), self.prompt_name, None, self.prompt_clear, self.prompt_pick))
+            if role in models.PACKS:
+                filename = label("", "muted")
+                pick = button("选择文件…", lambda k=role: self.choose_prompt(k))
+                clear = button("恢复内置", lambda k=role: self.choose_prompt(k, reset=True), "link")
+                title = lib.LABELS[role] + "提示词"
+                pick.setAccessibleName("选择" + title + "文件")
+                clear.setAccessibleName("恢复内置" + title)
+                self.prompt_rows[role] = filename, clear, pick
+                lines.append(box(label(title), filename, None, clear, pick))
         top = panel(box(label("分析来源", "h2"), label("本地模型 / 云端 API", "muted"), None, self.probe_button), *lines,
                     label("文本字幕在本机读取。听写只用于明确选择听写的影片。暂缓保留进度，恢复后可补做。", "muted", True))
         controls = box(button("高级设置  ▾", self.toggle_editor, "link"), None,
@@ -291,20 +296,23 @@ class ModelPage(QWidget):
             cfg = models.validate(json.loads(self.editor.toPlainText()))
         except ValueError as exc:
             self.note.setText(str(exc))
-            self.prompt_name.setText("请修复高级设置")
-            self.prompt_name.setToolTip("")
-            self.prompt_pick.setEnabled(False)
-            self.prompt_clear.setEnabled(False)
+            for filename, clear, pick in self.prompt_rows.values():
+                filename.setText("请修复高级设置")
+                filename.setToolTip("")
+                pick.setEnabled(False)
+                clear.setEnabled(False)
             for state, _ in self.rows.values():
                 state.setText("请修复高级设置")
             return False
-        visual = cfg.get("visual", {})
-        path = visual_prompts.selected(visual)
-        name = Path(path).name if path else ("内置" if visual else "先配置画面模型")
-        self.prompt_name.setText(name if len(name) < 46 else name[:42] + "…")
-        self.prompt_name.setToolTip(path or "为当前画面模型选择提示词文件。切换模型 ID 时自动切换。")
-        self.prompt_pick.setEnabled(bool(visual))
-        self.prompt_clear.setEnabled(bool(path))
+        for role, (filename, clear, pick) in self.prompt_rows.items():
+            spec = cfg.get(role, {})
+            path = prompt_files.selected(spec)
+            title = lib.LABELS[role]
+            name = Path(path).name if path else ("内置" if spec else f"先配置{title}模型")
+            filename.setText(name if len(name) < 46 else name[:42] + "…")
+            filename.setToolTip(path or f"为当前{title}模型选择提示词文件。切换模型 ID 时自动切换。")
+            pick.setEnabled(bool(spec))
+            clear.setEnabled(bool(path))
         for role, (state, pause) in self.rows.items():
             spec = cfg.get(role)
             text = "沿用声音模型" if role == "asr" and cfg.get("audio") else "尚未设置"
@@ -325,23 +333,26 @@ class ModelPage(QWidget):
         self.note.setText("草稿尚未保存。试跑和队列仍使用已保存的设置。")
         return True
 
-    def choose_prompt(self, *, reset=False):
+    def choose_prompt(self, role, *, reset=False):
         """Change just this model's binding, including for custom managed commands."""
         try:
             cfg = models.validate(json.loads(self.editor.toPlainText()))
-            spec = cfg["visual"]
+            spec = cfg[role]
             paths = spec.setdefault("prompt_files", {})
             if reset:
                 paths.pop(spec["model"], None)
                 if not paths:
                     del spec["prompt_files"]
             else:
-                path, _ = QFileDialog.getOpenFileName(self, "选择画面提示词文件",
-                                                     paths.get(spec["model"], ""), "提示词文件 (*.json)")
+                root, _ = skill.installation()
+                examples = root / ("prompts/audio" if role == "audio" else "prompts")
+                initial = paths.get(spec["model"], str(examples) if examples.is_dir() else "")
+                path, _ = QFileDialog.getOpenFileName(self, f"选择{lib.LABELS[role]}提示词文件",
+                                                     initial, "提示词文件 (*.json)")
                 if not path:
                     return
                 paths[spec["model"]] = path
-                models.mount(spec)
+                models.mount(spec, role)
             self.editor.setPlainText(json.dumps(cfg, indent=2, ensure_ascii=False))
         except ValueError as exc:
             error(self, exc)
@@ -399,7 +410,7 @@ class ModelPage(QWidget):
         for name, kind in KINDS:
             spec = cfg.get(kind, cfg.get("audio") if kind == "asr" else None)
             if kind not in models.deferred(cfg) and spec and spec.get("allow_remote") and "base_url" in spec:
-                if kind == "visual" and (path := visual_prompts.selected(spec)):
+                if kind in models.PACKS and (path := prompt_files.selected(spec)):
                     name += f"（含 {Path(path).name} 的提示词）"
                 remote.append(f"{name} → {spec['base_url']}")
         if remote and QMessageBox.question(

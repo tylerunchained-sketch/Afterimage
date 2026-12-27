@@ -124,16 +124,17 @@ class VisualPrompts(SyntheticLibrary):
                     self.assertNotIn("offline", str(body))
         for kind in ("audio", "asr"):
             base = models.build_request(LOCAL, kind, 0, 2, b"audio")
-            self.assertEqual(base, models.build_request(self.spec, kind, 0, 2, b"audio"))
+            self.assertEqual(base, models.build_request(models.mount(self.spec), kind, 0, 2, b"audio"))
 
     def test_validation_before_sending(self):
         for bad in (None, 2, [], {"fixture": False}, {"": str(self.file)}, {"fixture": "relative.json"},
                     {"fixture": "https://invalid.example/file"}, {"fixture": "//share/path/a.json"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 models.validate({"visual": dict(LOCAL, prompt_files=bad)})
-        for role in ("audio", "asr"):
-            with self.assertRaises(ValueError):
-                models.validate({role: self.spec})
+        with self.assertRaises(ValueError):
+            models.validate({"asr": self.spec})
+        with self.assertRaisesRegex(models.LocalModelUnavailable, "声音提示词"):
+            models.validate({"audio": self.spec}, files=True)
         for invalid in (b"\xff", b"[]", b"{", b'{"version":1,"version":1}', json.dumps(pack(version=True)),
                         json.dumps(pack(version=2)), json.dumps(pack(numbered=1)), json.dumps(pack(detail=123)),
                         json.dumps(pack(review=" ")), json.dumps(pack(tasks={"general": "one"})),
@@ -365,11 +366,12 @@ class PromptSettings(SyntheticLibrary):
         self.addCleanup(w.db.close)
         self.addCleanup(w.close_panel)
         page = w.models
-        self.assertFalse(page.prompt_clear.isEnabled())
+        filename, clear, pick = page.prompt_rows["visual"]
+        self.assertFalse(clear.isEnabled())
         with patch.object(preferences.QFileDialog, "getOpenFileName", return_value=(str(path), "")):
-            page.prompt_pick.click()
-        self.assertEqual(page.prompt_name.text(), path.name)
-        self.assertTrue(page.prompt_clear.isEnabled())
+            pick.click()
+        self.assertEqual(filename.text(), path.name)
+        self.assertTrue(clear.isEnabled())
         self.assertEqual(models.settings(self.home), cfg)
         page.save()
         saved = models.settings(self.home)
@@ -378,7 +380,7 @@ class PromptSettings(SyntheticLibrary):
         dlg.url.setText("http://127.0.0.1:9002/v1")
         dlg.model.setText("alt")
         self.assertEqual(visual_prompts.selected(dlg.spec()), str(old))
-        page.prompt_clear.click()
+        clear.click()
         page.save()
         self.assertEqual(models.settings(self.home), cfg)
         self.assertTrue(path.exists())

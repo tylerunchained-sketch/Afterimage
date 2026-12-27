@@ -8,6 +8,8 @@
 
 - 运行 `python -m unittest tests.test_visual_prompts -v` 验证画面提示词随模型 ID 选择。覆盖草稿和恢复内置、离线模型、请求内容与图号、动作与高清细节、复核独立性、并发期间修改文件、错误暂停、修复续跑及相关提示变化后保留原版本。
 
+- 运行 `python -m unittest tests.test_audio_prompts tests.test_prompt_guide -v` 验证声音提示词的绑定、草稿、复核、并发、修复续跑和听写隔离。用合成影片、模拟接口核对试跑及正式记录，再把[提示词编写指南](../skills/afterimage/references/prompts.md)中的示例交给实际的文件加载、摘录、检索与复核流程检查。
+
 - 运行 `python -m unittest tests.test_model_portability -v` 可单独核对换模型时的请求和回包。覆盖不同模型名称、图文排列、文本块、结构化听音、截断、复核措辞变化、旧记录读取和中断续跑。检查同一问题换了标题后，摘录、复核主题和原片时间范围仍一致，画面中的字句也不会因此变成复核指令。
 
 - 运行 `python -m unittest tests.test_concurrency -v` 可单独核对并发处理。用本机模拟服务让片段乱序返回、卡在响应头前或正文中途、反复出错。检查暂停、降回串行续跑、按原片时间保存、旧断点和自管服务重启。用临时文件检查 `.basalt` 权重缺失和变化，无需下载模型。

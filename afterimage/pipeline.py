@@ -24,13 +24,15 @@ def kind_for(item):
     return item["layer"]
 
 
-def resolve(cfg, kind):
+def resolve(cfg, kind, *, required=True):
     if kind in models.deferred(cfg):
         raise ValueError("此项已暂缓，请先在模型设置中恢复。")
     spec = cfg.get(kind) or (cfg.get("audio") if kind == "asr" else None)
     if not spec:
+        if not required:
+            return None
         raise ValueError(f"请先配置{lib.LABELS.get(kind, '听写')}模型")
-    return models.mount(spec) if kind == "visual" else spec
+    return models.mount(spec, kind)
 
 
 def _subtitles(db, item, check):
@@ -156,20 +158,19 @@ def analyze(engine, spec, kind, a, b, payload, facts, check, review=False, *, vi
     elif visual_type == "animation" and facts.get("changes") and (
             facts.get("cuts") or len(facts["changes"]) > 1):
         focus = "motion"
-    if kind == "visual":
-        spec = models.mount(spec)
-        if focus and not spec.get("_visual_pack"):
-            visual_type, focus = focus, None
+    spec = models.mount(spec, kind)
+    if kind == "visual" and focus and not spec.get("_visual_pack"):
+        visual_type, focus = focus, None
     result = observe(engine, spec, kind, a, b, payload, check, review=review,
                      visual_type=visual_type, visual_focus=focus)
     result.update(facts, method="model")
     if kind in ("visual", "audio"):
         result["review_format"] = recheck.FORMAT
+        if pack := spec.get(f"_{kind}_pack"):
+            result["prompt_pack"] = pack.fingerprint()
     result["flags"] = doubts(kind, result)
     if kind == "visual":
         result["visual_prompt"] = focus or visual_type
-        if pack := spec.get("_visual_pack"):
-            result["prompt_pack"] = pack.fingerprint()
         text, guessed = visual_text(result["raw"], current=True)
         # Preserve literal review headings in OCR even on readers with the old fallback.
         if text != result["raw"] or "需复核" in result["raw"]:
@@ -366,7 +367,7 @@ def process(db, home, item, engine, check):
     if kind in models.deferred(cfg):
         raise lib.Interrupted
     # A track containing only true zero samples can be classified without any model.
-    spec = resolve(cfg, kind) if kind == "visual" else cfg.get(kind) or cfg.get("audio")
+    spec = resolve(cfg, kind, required=kind == "visual")
     params = sampling.profile(item["mode"], kind, review)
     provenance = {"revision": REVISION, "kind": kind, "mode": item["mode"],
                   "sampling": params, "review": review}
@@ -397,7 +398,7 @@ def process(db, home, item, engine, check):
             models.validate({kind: spec}, files=True)
         prompt = models.build_request(spec, kind, 0, 1, [] if kind == "visual" else b"", review,
                                       visual_type=visual_type)
-        provenance.update(models.identify(spec, previous=prior.get("config"), visual_type=visual_type,
+        provenance.update(models.identify(spec, kind=kind, previous=prior.get("config"), visual_type=visual_type,
                                           review=review), prompt=lib.key(prompt["messages"]))
     boundaries = set()
     if kind == "visual":

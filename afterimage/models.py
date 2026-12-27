@@ -14,13 +14,14 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import api_keys, prompts, providers, visual_prompts
+from . import api_keys, audio_prompts, prompt_files, prompts, providers, visual_prompts
 from . import library as lib
 from .runtime import Child, Meter
 
 # Keep the public prompt dictionaries available to existing local agents.
 PROMPTS = prompts.PROMPTS
 VISUAL = prompts.VISUAL
+PACKS = {"visual": visual_prompts, "audio": audio_prompts}
 
 
 class ModelError(RuntimeError):
@@ -31,20 +32,30 @@ class LocalModelUnavailable(ValueError):
     """A shared local dependency cannot be opened. Retrying every clip cannot fix it."""
 
 
-def mount(spec):
+def service_spec(spec):
+    """Share a service with other tasks without inheriting their instructions."""
+    keys = ("prompt_files", "_visual_pack", "_audio_pack")
+    if not any(key in spec for key in keys):
+        return spec
+    return {k: v for k, v in spec.items() if k not in keys}
+
+
+def mount(spec, kind="visual"):
     """Resolve only the active model. Workers reuse this snapshot across all requests in a job."""
+    if kind == "asr":
+        return service_spec(spec)
     if "prompt_files" not in spec:
         return spec
-    bound = spec.copy()
-    visual_prompts.check_paths(bound.pop("prompt_files"))
-    if path := visual_prompts.selected(spec):
+    prompt_files.check_paths(spec["prompt_files"])
+    bound = service_spec(spec)
+    if path := prompt_files.selected(spec):
         try:
-            pack = visual_prompts.load(path)
+            pack = PACKS[kind].load(path)
             if spec.get("prompt_style") == "concise" and not pack.concise:
-                raise ValueError("请在画面提示词文件中提供 concise，或取消精简风格")
+                raise ValueError(f"请在{lib.LABELS[kind]}提示词文件中提供 concise，或取消精简风格")
         except ValueError as exc:
             raise LocalModelUnavailable(f"{Path(path).name} · {exc}") from None
-        bound["_visual_pack"] = pack
+        bound[f"_{kind}_pack"] = pack
     return bound
 
 
@@ -80,12 +91,14 @@ def validate(cfg, *, files=False):
             raise ValueError("prompt_style 可选 standard 或 concise")
         if "image_layout" in spec and (kind != "visual" or spec["image_layout"] not in ("auto", "images_first")):
             raise ValueError("image_layout 只用于画面，可选 auto 或 images_first")
-        if "_visual_pack" in spec and (kind != "visual" or not isinstance(spec["_visual_pack"], visual_prompts.Pack)):
-            raise ValueError("请在 visual.prompt_files 配置画面提示词文件")
+        for role, module in PACKS.items():
+            key = f"_{role}_pack"
+            if key in spec and (role != kind or not isinstance(spec[key], module.Pack)):
+                raise ValueError(f"请在 {role}.prompt_files 配置{lib.LABELS[role]}提示词文件")
         if "prompt_files" in spec:
-            if kind != "visual":
-                raise ValueError("prompt_files 只用于画面")
-            visual_prompts.check_paths(spec["prompt_files"])
+            if kind not in PACKS:
+                raise ValueError("prompt_files 只用于画面和声音，听写使用独立指令")
+            prompt_files.check_paths(spec["prompt_files"])
         if "key_env" in spec and not isinstance(spec["key_env"], str):
             raise ValueError("key_env 需填写环境变量名称")
         api = spec.get("api", "chat")
@@ -96,8 +109,8 @@ def validate(cfg, *, files=False):
         if "key_dpapi" in spec and not isinstance(spec["key_dpapi"], str):
             raise ValueError("加密密钥格式无效")
         check_files = files and kind not in cfg.get("defer", [])
-        if check_files and kind == "visual":
-            mount(spec)
+        if check_files and kind in PACKS:
+            mount(spec, kind)
         if api != "chat" and ("command" in spec or spec.get("structured")):
             raise ValueError("该接口不支持自管启动或 Chat 结构化输出")
         if api in ("deepseek_asr", "transcriptions") and spec.get("options"):
@@ -165,16 +178,16 @@ def save(home, cfg):
     os.replace(f.name, Path(home) / "models.json")
 
 
-def identify(spec, *, previous=None, visual_type=None, review=False):
+def identify(spec, *, kind="visual", previous=None, visual_type=None, review=False):
     """Fingerprint the effective configuration without writing paths or secret values to observations."""
-    spec = mount(spec)
+    spec = mount(spec, kind)
     files = []
     for arg in spec.get("command", []):
         if arg.lower().endswith((".exe", ".gguf", ".basalt")):
             file = Path(spec.get("cwd", ""), arg)
             if file.is_file():
                 files.append(lib.signature(file))
-    config = {k: v for k, v in spec.items() if k not in ("key_dpapi", "_visual_pack")}
+    config = {k: v for k, v in service_spec(spec).items() if k != "key_dpapi"}
     # Scheduling does not change the input. Continue checkpoints from builds
     # that included an explicit concurrency value if their full key matches.
     if "concurrency" in config and previous != lib.key(config, files):
@@ -182,17 +195,23 @@ def identify(spec, *, previous=None, visual_type=None, review=False):
     identity = {"model": spec["model"], "config": lib.key(config, files)}
     if pack := spec.get("_visual_pack"):
         identity["visual_instructions"] = pack.fingerprint(visual_type, review=review, style=spec.get("prompt_style"))
+    if pack := spec.get("_audio_pack"):
+        identity["audio_instructions"] = lib.key(pack.recipe(review=review, style=spec.get("prompt_style")))
     return identity
 
 
 def build_request(spec, kind, start, end, media, review=False, *, visual_type="general", visual_focus=None):
+    spec = mount(spec, kind)
     structured = spec.get("structured") and kind in ("audio", "asr")
-    template, indexed = None, visual_type in lib.STORY_TYPES
-    if kind == "visual" and (pack := mount(spec).get("_visual_pack")):
+    system, template, indexed = None, None, visual_type in lib.STORY_TYPES
+    if kind == "visual" and (pack := spec.get("_visual_pack")):
         template, indexed = pack.recipe(visual_type, review=review, focus=visual_focus, style=spec.get("prompt_style"))
+    elif kind == "audio" and (pack := spec.get("_audio_pack")):
+        system, template = pack.recipe(review=review, style=spec.get("prompt_style"))
     system, prompt = prompts.instructions(kind, visual_type, end - start, review=review,
                                           style=spec.get("prompt_style"), structured=structured,
-                                          template=template, count=len(media) if template else 0)
+                                          system=system, template=template,
+                                          count=len(media) if template and kind == "visual" else 0)
     if kind == "visual":
         content = []
         for i, (at, data) in enumerate(media, 1):
@@ -349,10 +368,8 @@ class Engine:
                 self.close()
 
     def select(self, spec, check, kind="visual"):
-        if kind == "visual" and ("prompt_files" in spec or "_visual_pack" in spec):
-            # Wording belongs to the request. Editing a pack between jobs does
-            # not require unloading and reloading an otherwise identical model.
-            spec = {k: v for k, v in mount(spec).items() if k != "_visual_pack"}
+        # Editing a pack between jobs never requires reloading the model.
+        spec = service_spec(mount(spec, kind))
         with self._state:
             if spec == self.spec and (not self.child or self.child.proc.poll() is None):
                 validate({kind: spec})
@@ -402,8 +419,7 @@ class Engine:
 
     def ask(self, spec, kind, start, end, media, check, *, review=False, visual_type="general",
             visual_focus=None, restart_on_error=False):
-        if kind == "visual":
-            spec = mount(spec)
+        spec = mount(spec, kind)
         payload = build_request(spec, kind, start, end, media, review, visual_type=visual_type, visual_focus=visual_focus)
         with self._state:
             while self._restart_pending:
