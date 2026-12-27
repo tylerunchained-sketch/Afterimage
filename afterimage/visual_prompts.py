@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from . import library as lib
@@ -18,17 +18,27 @@ class Pack:
     detail: str = ""
     concise: str = ""
     numbered: bool = False
+    first_pass_overrides: dict[str, dict] = field(default_factory=dict)
 
-    def template(self, task, *, review=False, focus=None, style=None):
+    def recipe(self, task, *, review=False, focus=None, style=None):
         # Keep the selected preset even on a close look at a still or a moving subject.
         if task in ("motion", "detail"):
             task, focus = ("animation" if task == "motion" else "general"), task
         if task == "legacy":
             task = "general"
-        extra = {"detail": self.detail, "motion": self.motion, None: ""}[focus]
-        parts = (self.common, self.tasks[task], extra, self.review if review else self.first_pass,
-                 self.concise if style == "concise" else "")
-        return "\n".join(text for text in parts if text)
+        # A measured instruction can stand on its own for one first-pass route.
+        # In particular, a normal shot need not use the layout for a motion study.
+        override = None if review else self.first_pass_overrides.get(focus or task)
+        numbered = self.numbered
+        if override:
+            parts = (override["text"],)
+            numbered = override.get("numbered", numbered)
+        else:
+            extra = {"detail": self.detail, "motion": self.motion, None: ""}[focus]
+            parts = (self.common, self.tasks[task], extra, self.review if review else self.first_pass)
+        if style == "concise":
+            parts += (self.concise,)
+        return "\n".join(text for text in parts if text), numbered or task in lib.STORY_TYPES
 
     def fingerprint(self, task=None, *, review=False, style=None):
         """An edit to another preset or phase must not discard useful progress."""
@@ -39,8 +49,7 @@ class Pack:
             variants.append("detail")
             if task == "animation":
                 variants.append("motion")
-        return lib.key(self.numbered or task in lib.STORY_TYPES,
-                       [self.template(task, review=review, focus=f, style=style) for f in variants])
+        return lib.key([self.recipe(task, review=review, focus=f, style=style) for f in variants])
 
 
 def check_paths(paths):
@@ -65,6 +74,15 @@ def _unique(pairs):
     return obj
 
 
+def _text(key, value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"画面提示词 {key} 需要非空文本")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise ValueError(f"画面提示词 {key} 含无效字符") from None
+
+
 def load(path):
     """Only validated text can enter a request. No interpolation of paths, options or environment."""
     try:
@@ -78,13 +96,16 @@ def load(path):
     tasks = data.get("tasks")
     if not isinstance(tasks, dict) or set(tasks) != set(lib.VISUAL_TYPES):
         raise ValueError("画面提示词 tasks 需要 " + "、".join(lib.VISUAL_TYPES))
-    for key, value in (*tasks.items(), *data.items()):
-        if key in ("tasks", "numbered"):
-            continue
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"画面提示词 {key} 需要非空文本")
-        try:
-            value.encode("utf-8")
-        except UnicodeError:
-            raise ValueError(f"画面提示词 {key} 含无效字符") from None
+    overrides = data.get("first_pass_overrides", {})
+    if not isinstance(overrides, dict) or overrides.keys() - {*lib.VISUAL_TYPES, "motion", "detail"}:
+        raise ValueError("first_pass_overrides 仅接受画面类型、motion 或 detail")
+    for key, value in overrides.items():
+        if (not isinstance(value, dict) or value.keys() - {"text", "numbered"}
+                or type(value.get("numbered", False)) is not bool):
+            raise ValueError(f"首遍指令 {key} 只接受 text 和可选的布尔值 numbered")
+        _text(key, value.get("text"))
+    for key, value in tasks.items():
+        _text(key, value)
+    for key in data.keys() - {"tasks", "numbered", "first_pass_overrides"}:
+        _text(key, data[key])
     return Pack(**data)

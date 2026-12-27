@@ -71,10 +71,9 @@ _CONCISE = {
 }
 
 
-def instructions(kind, visual_type, duration, *, review, style, structured, pack=None, focus=None, count=0):
+def instructions(kind, visual_type, duration, *, review, style, structured, template=None, count=0):
     """Return the optional system instruction and the user instruction for this task."""
-    if kind == "visual" and pack:
-        template = pack.template(visual_type, review=review, focus=focus, style=style)
+    if kind == "visual" and template is not None:
         return None, f"片段时长 {duration:.3f} 秒。\n" + template.replace("{count}", str(count))
     prompt = VISUAL[visual_type] if kind == "visual" else PROMPTS[kind]
     if review and kind != "visual":

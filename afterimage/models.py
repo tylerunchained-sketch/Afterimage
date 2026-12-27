@@ -187,12 +187,13 @@ def identify(spec, *, previous=None, visual_type=None, review=False):
 
 def build_request(spec, kind, start, end, media, review=False, *, visual_type="general", visual_focus=None):
     structured = spec.get("structured") and kind in ("audio", "asr")
-    pack = mount(spec).get("_visual_pack") if kind == "visual" else None
+    template, indexed = None, visual_type in lib.STORY_TYPES
+    if kind == "visual" and (pack := mount(spec).get("_visual_pack")):
+        template, indexed = pack.recipe(visual_type, review=review, focus=visual_focus, style=spec.get("prompt_style"))
     system, prompt = prompts.instructions(kind, visual_type, end - start, review=review,
                                           style=spec.get("prompt_style"), structured=structured,
-                                          pack=pack, focus=visual_focus, count=len(media) if pack else 0)
+                                          template=template, count=len(media) if template else 0)
     if kind == "visual":
-        indexed = visual_type in lib.STORY_TYPES or (pack and pack.numbered)
         content = []
         for i, (at, data) in enumerate(media, 1):
             if indexed:

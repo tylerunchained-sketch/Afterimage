@@ -49,12 +49,44 @@ class VisualPrompts(SyntheticLibrary):
         for path in examples:
             spec = models.mount(dict(LOCAL, prompt_files={"fixture": str(path)}))
             for kind in lib.VISUAL_TYPES:
-                with self.subTest(file=path.name, kind=kind):
+                with self.subTest(file=path.name, kind=kind), patch.dict(models.VISUAL, clear=True):
                     body = models.build_request(spec, "visual", 20, 23, MEDIA, visual_type=kind)
                     self.assertNotIn("{count}", str(body))
                     self.assertNotIn(path.name, str(body))
-                    self.assertNotIn(models.VISUAL[kind], str(body))
                     self.assertIn("1.700", str(body))
+                    review = models.build_request(spec, "visual", 20, 23, MEDIA, True, visual_type=kind)
+                    self.assertIn("1.700", str(review))
+
+    def test_independent_first_pass_wording_and_frame_labels_do_not_leak_into_other_routes(self):
+        overrides = {"live": {"text": "真人原样 {count}", "numbered": False},
+                     "storyboard": {"text": "分镜原样"},
+                     "motion": {"text": "动作原样"}}
+        self.write(first_pass_overrides=overrides)
+        bound = models.mount(self.spec)
+
+        def parts(task, focus=None, review=False):
+            body = models.build_request(bound, "visual", 20, 23, MEDIA, review, visual_type=task, visual_focus=focus)
+            return [p["text"] for p in body["messages"][0]["content"] if p["type"] == "text"]
+
+        self.assertEqual(parts("live"), ["片段时长 3.000 秒。\n真人原样 2\n各图在片段内的秒数依次为 0.002、1.700。"])
+        self.assertEqual(parts("storyboard")[-1], "片段时长 3.000 秒。\n分镜原样")
+        self.assertEqual(parts("animation", "motion")[-1], "片段时长 3.000 秒。\n动作原样")
+        self.assertIn("图1（片段内0.002秒）", parts("live", "detail"))
+        self.assertIn("任务 live\n高清提示\n首遍要求", parts("live", "detail")[-1])
+        self.assertIn("任务 live\n复核要求", parts("live", review=True)[-1])
+        self.assertNotIn("真人原样", str(parts("live", review=True)))
+        overrides["live"]["numbered"] = True
+        self.write(first_pass_overrides=overrides)
+        for task, review, changes in (("live", False, True), ("live", True, False), ("animation", False, False)):
+            old, new = [models.identify(s, visual_type=task, review=review) for s in (bound, self.spec)]
+            self.assertEqual(old != new, changes)
+
+    def test_invalid_first_pass_variants_do_not_fall_back_to_builtin(self):
+        for bad in ([], {"other": {"text": "x"}}, {"live": "x"}, {"live": {}}, {"live": {"text": ""}},
+                    {"motion": {"text": "x", "numbered": 1}}, {"detail": {"text": "x", "options": {}}}):
+            self.write(first_pass_overrides=bad)
+            with self.subTest(bad=bad), self.assertRaises(models.LocalModelUnavailable):
+                models.mount(self.spec)
 
     def test_round_trip_between_two_mounted_models_and_no_extra_style_from_the_application(self):
         other = self.root / "second.json"
