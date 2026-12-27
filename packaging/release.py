@@ -23,7 +23,8 @@ def git(*args):
 def check_source(archive):
     names = archive.namelist()
     for name in names:
-        if name.endswith("/") or name in ("docs/progress.png", "docs/library.png", "docs/queue.png", "docs/board.png"):
+        if name.endswith("/") or name in ("docs/progress.png", "docs/model-setup.png", "docs/library.png",
+                                          "docs/queue.png", "docs/board.png"):
             continue
         prompt = posixpath.dirname(name) in ("prompts", "prompts/audio") and name.endswith(".json")
         if not prompt and name != "LICENSE" and not name.endswith((".md", ".py", ".yaml", ".cmd", ".spec",
